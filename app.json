@@ -1,0 +1,18 @@
+{
+  "expo": {
+    "name": "DevSpace",
+    "slug": "devspace",
+    "scheme": "devspace",
+    "version": "1.0.0",
+    "android": {
+      "softwareKeyboardLayoutMode": "resize",
+      "backgroundColor": "#020617"
+    },
+    "extra": {
+      "eas": {
+        "projectId": "4b4eadfb-c496-43a1-800e-6e1cd3f3d645"
+      }
+    },
+    "owner": "try01116"
+  }
+}
