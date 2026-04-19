@@ -1,3 +1,5 @@
+// File Path: app/(tabs)/profile.tsx
+
 import FollowListModel from "@/components/FollowListModel";
 import { API_URL } from "@/constants/api";
 import { getToken, removeToken } from "@/constants/authStorage";
@@ -19,6 +21,9 @@ type AlertButton = { text: string; onPress?: () => void; isDestructive?: boolean
 export default function ProfileScreen() {
   const [user, setUser] = useState<any>(null);
   const [showProfileMenu, setShowProfileMenu] = useState(false);
+  
+
+  const [showHelpModal, setShowHelpModal] = useState(false);
 
   // Bio & Privacy States
   const [bio, setBio] = useState("");
@@ -185,6 +190,23 @@ export default function ProfileScreen() {
     ]);
   };
 
+  // Function to convert text to clickable links
+  const renderBioWithLinks = (text: string) => {
+    if (!text) return "Add a bio to let developers know you better!";
+    const urlRegex = /(https?:\/\/[^\s]+)/g;
+    const parts = text.split(urlRegex);
+    return parts.map((part, index) => {
+      if (part.match(urlRegex)) {
+        return (
+          <Text key={index} style={{ color: '#38bdf8', textDecorationLine: 'underline' }} onPress={() => Linking.openURL(part)}>
+            {part}
+          </Text>
+        );
+      }
+      return <Text key={index}>{part}</Text>;
+    });
+  };
+
   return (
     <View style={styles.container}>
       <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ paddingBottom: 40 }}>
@@ -198,6 +220,13 @@ export default function ProfileScreen() {
           </View>
           {showProfileMenu && (
             <View style={styles.mainDropdownMenu}>
+              {/* 👇 NAYA: Help Guide Option Added */}
+              <TouchableOpacity style={styles.menuItem} onPress={() => { setShowProfileMenu(false); setShowHelpModal(true); }}>
+                <Ionicons name="book-outline" size={18} color="#38bdf8" />
+                <Text style={[styles.menuText, { color: "#38bdf8" }]}>Help Guide</Text>
+              </TouchableOpacity>
+              <View style={styles.menuDivider} />
+
               <TouchableOpacity style={styles.menuItem} onPress={handleLogout}>
                 <Ionicons name="log-out-outline" size={18} color="#ef4444" />
                 <Text style={[styles.menuText, { color: "#ef4444" }]}>Logout</Text>
@@ -253,7 +282,8 @@ export default function ProfileScreen() {
               </TouchableOpacity>
             </View>
           ) : (
-            <Text style={styles.bioText}>{bio || "Add a bio to let developers know you better!"}</Text>
+            // Apply Clickable Links Format Function
+            <Text style={styles.bioText}>{renderBioWithLinks(bio)}</Text>
           )}
         </View>
 
@@ -420,6 +450,45 @@ export default function ProfileScreen() {
         <FollowListModel visible={listVisible} onClose={() => setListVisible(false)} type={listType} userId={user._id} />
       )}
 
+      {/* Detailed Help Modal */}
+      <Modal visible={showHelpModal} animationType="slide" transparent={true}>
+        <View style={styles.helpModalOverlay}>
+          <View style={styles.helpModalContent}>
+            <View style={styles.helpModalHeader}>
+              <View style={{flexDirection: 'row', alignItems: 'center'}}>
+                <Ionicons name="book" size={24} color="#38bdf8" style={{marginRight: 8}} />
+                <Text style={styles.helpModalTitle}>DevSpace App Guide</Text>
+              </View>
+              <TouchableOpacity onPress={() => setShowHelpModal(false)}>
+                <Ionicons name="close-circle" size={28} color="#475569" />
+              </TouchableOpacity>
+            </View>
+            <ScrollView style={styles.helpScroll} showsVerticalScrollIndicator={false}>
+              <Text style={styles.helpIntro}>Welcome to DevSpace! Here's everything you need to know to use all features effectively.</Text>
+
+              <Text style={styles.helpHeading}>1. Connecting PC Agent (VS Code)</Text>
+              <Text style={styles.helpText}>Go to the <Text style={{fontWeight: 'bold', color: '#fff'}}>Editor Tab</Text>. When offline, you'll see steps to connect your PC. Copy the agent code provided, run it on your PC using Node.js, and enter the 6-digit PIN back in the app. This creates a secure AES-256 encrypted session allowing you to edit PC files and run terminal commands directly from your phone.</Text>
+
+              <Text style={styles.helpHeading}>2. Project Rooms & Chat</Text>
+              <Text style={styles.helpText}>In the <Text style={{fontWeight: 'bold', color: '#fff'}}>Chats Tab</Text>, tap the '+' icon to create a Group Workspace, or use the Search icon to start 1-on-1 chats. Long-press any chat room to Pin it to the top or Delete it. Swipe right on a message to reply to it.</Text>
+
+              <Text style={styles.helpHeading}>3. API Tester</Text>
+              <Text style={styles.helpText}>Inside any chat, tap the <Text style={{color: '#fbbf24'}}>⚡ Lightning icon</Text> at the top. This opens the API tester. You can send GET, POST, PUT, DELETE requests and instantly share the JSON response right into the chat room.</Text>
+
+              <Text style={styles.helpHeading}>4. GitHub Webhooks Integration</Text>
+              <Text style={styles.helpText}>Want auto-notifications when someone pushes code? Go to Group Info and copy the <Text style={{fontWeight: 'bold', color: '#38bdf8'}}>Room ID</Text>. Go to your GitHub Repository -{'>'} Settings -{'>'} Webhooks. Add URL: {'\n'} <Text style={{color: '#10b981'}}>https://gutsily-nontoned-kellen.ngrok-free.dev/api/webhooks/github?chatId=YOUR_ROOM_ID</Text> {'\n'}Select Content type as application/json. Boom! Push events will appear in chat.</Text>
+
+              <Text style={styles.helpHeading}>5. Workspace Center (Tasks & Tracking)</Text>
+              <Text style={styles.helpText}>Inside a chat, tap the <Text style={{color: '#38bdf8'}}>💼 Briefcase icon</Text>. Here you can pin important links, manage  Tasks (Todo/Doing/Done), and Admins can link specific WakaTime folders & GitHub Repos. The Productivity Dashboard will then show live stats for each member based on what they are tracking.</Text>
+
+              <Text style={styles.helpHeading}>6. Linking Github & WakaTime</Text>
+              <Text style={styles.helpText}>In this <Text style={{fontWeight: 'bold', color: '#fff'}}>Profile Tab</Text>, you can link your accounts. {'\n'}• <Text style={{color: '#fff'}}>GitHub:</Text> Just enter your username. {'\n'}• <Text style={{color: '#fff'}}>WakaTime:</Text> Go to wakatime.com/settings/api-key, copy the secret API key, and paste it here. {'\n'}You can toggle the switch to make these stats Public or Private for others visiting your profile.</Text>
+
+            </ScrollView>
+          </View>
+        </View>
+      </Modal>
+
       {/* Generic Custom Alert Modal */}
       <Modal visible={customAlert.visible} transparent={true} animationType="fade">
         <View style={styles.customAlertOverlay}>
@@ -501,6 +570,16 @@ const styles = StyleSheet.create({
   repoCard: { backgroundColor: "#020617", padding: 12, borderRadius: 10, marginBottom: 8, flexDirection: "row", justifyContent: "space-between", borderLeftWidth: 3, borderLeftColor: "#38bdf8", borderWidth: 1, borderColor: '#1e293b' },
   repoName: { color: "#e2e8f0", fontWeight: "bold", fontSize: 13 },
   repoLang: { color: "#94a3b8", fontSize: 11 },
+
+  // Help Modal UI
+  helpModalOverlay: { flex: 1, backgroundColor: 'rgba(0,0,0,0.85)', justifyContent: 'flex-end' },
+  helpModalContent: { backgroundColor: '#0f172a', height: '88%', borderTopLeftRadius: 24, borderTopRightRadius: 24, padding: 25, borderWidth: 1, borderColor: '#1e293b' },
+  helpModalHeader: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 20 },
+  helpModalTitle: { color: '#f8fafc', fontSize: 20, fontWeight: 'bold' },
+  helpScroll: { flex: 1, marginBottom: 10 },
+  helpIntro: { color: '#94a3b8', fontSize: 15, lineHeight: 22, fontStyle: 'italic' },
+  helpHeading: { color: '#38bdf8', fontSize: 17, fontWeight: 'bold', marginTop: 20, marginBottom: 6 },
+  helpText: { color: '#cbd5e1', fontSize: 14, lineHeight: 24 },
 
   // Custom Alert UI
   customAlertOverlay: { flex: 1, backgroundColor: 'rgba(0,0,0,0.7)', justifyContent: 'center', alignItems: 'center', padding: 20 },

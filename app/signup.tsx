@@ -1,12 +1,18 @@
-import { View, Text, TextInput, TouchableOpacity, StyleSheet, ActivityIndicator, Animated, Modal, KeyboardAvoidingView, Platform, ScrollView } from 'react-native';
+import { View, Text, TextInput, TouchableOpacity, StyleSheet, ActivityIndicator, Animated, Modal, Platform, ScrollView, Keyboard } from 'react-native';
 import { useState, useEffect, useRef } from 'react';
 import { router } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { API_URL } from '@/constants/api';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 type AlertButton = { text: string; onPress?: () => void; isDestructive?: boolean; isCancel?: boolean };
 
 export default function SignupScreen() {
+  const insets = useSafeAreaInsets();
+
+
+  const [keyboardHeight, setKeyboardHeight] = useState(0);
+
   const [username, setUsername] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -17,13 +23,10 @@ export default function SignupScreen() {
   const [isLoading, setIsLoading] = useState(false);
   const [focusedInput, setFocusedInput] = useState<string | null>(null);
 
-  // Animations
   const fadeAnim = useRef(new Animated.Value(0)).current;
   const slideAnim = useRef(new Animated.Value(30)).current;
 
-  // Custom Alert State
   const [customAlert, setCustomAlert] = useState<{ visible: boolean; title: string; message: string; type: 'success' | 'error' | 'warning' | 'info'; buttons?: AlertButton[]; }>({ visible: false, title: '', message: '', type: 'info' });
-
   const showAlert = (title: string, message: string, type: 'success' | 'error' | 'warning' | 'info' = 'info', buttons?: AlertButton[]) => setCustomAlert({ visible: true, title, message, type, buttons });
   const hideAlert = () => setCustomAlert(prev => ({ ...prev, visible: false }));
 
@@ -32,52 +35,75 @@ export default function SignupScreen() {
       Animated.timing(fadeAnim, { toValue: 1, duration: 600, useNativeDriver: true }),
       Animated.timing(slideAnim, { toValue: 0, duration: 600, useNativeDriver: true })
     ]).start();
+
+    const showEvent = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
+    const hideEvent = Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide';
+
+    const showSubscription = Keyboard.addListener(showEvent, (e) => {
+      setKeyboardHeight(e.endCoordinates.height);
+    });
+    const hideSubscription = Keyboard.addListener(hideEvent, () => {
+      setKeyboardHeight(0);
+    });
+
+    return () => {
+      showSubscription.remove();
+      hideSubscription.remove();
+    };
   }, []);
 
   const isValidEmail = (email: string) => email.includes('@') && email.includes('.');
 
   const handleSignup = async () => {
-  if (!username || !email || !password || !confirmPassword) return showAlert('Error', 'All fields are required', 'warning');
-  if (!isValidEmail(email)) return showAlert('Error', 'Enter a valid email address', 'warning');
-  if (password.length < 6) return showAlert('Error', 'Password must be at least 6 characters', 'warning');
-  if (password !== confirmPassword) return showAlert('Error', 'Passwords do not match', 'error');
+    if (!username || !email || !password || !confirmPassword) return showAlert('Error', 'All fields are required', 'warning');
+    if (!isValidEmail(email)) return showAlert('Error', 'Enter a valid email address', 'warning');
+    if (password.length < 6) return showAlert('Error', 'Password must be at least 6 characters', 'warning');
+    if (password !== confirmPassword) return showAlert('Error', 'Passwords do not match', 'error');
 
-  setIsLoading(true);
-  try {
-    const response = await fetch(`${API_URL}/auth/signup`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'ngrok-skip-browser-warning': 'true' },
-      body: JSON.stringify({ username, email, password }),
-    });
-
-    // 👇 Ngrok ke HTML error ko handle karne ka solid logic
-    const textResponse = await response.text();
-    let data;
+    setIsLoading(true);
     try {
-      data = JSON.parse(textResponse);
-    } catch (e) {
-      throw new Error("Server returned invalid data. Is your Ngrok URL correct and Backend running?");
-    }
+      const response = await fetch(`${API_URL}/auth/signup`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'ngrok-skip-browser-warning': 'true' },
+        body: JSON.stringify({ username, email, password }),
+      });
+      
+      const textResponse = await response.text();
+      let data;
+      try {
+        data = JSON.parse(textResponse);
+      } catch (e) {
+        throw new Error("Server returned invalid data. Is your Ngrok URL correct and Backend running?");
+      }
 
-    if (!response.ok) {
-      showAlert('Signup Failed', data.message || 'Something went wrong', 'error');
-      return;
-    }
+      if (!response.ok) {
+        showAlert('Signup Failed', data.message || 'Something went wrong', 'error');
+        return;
+      }
 
-    showAlert('Success!', 'Account created successfully. You can now login.', 'success', [
-      { text: 'Go to Login', onPress: () => router.replace('/login') }
-    ]);
-    
-  } catch (error: any) {
-    showAlert('Connection Error', error.message || 'Cannot connect to server.', 'error');
-  } finally {
-    setIsLoading(false); // 👈 Ye guarantee dega ki button ghumna band ho jaye
-  }
-};
+      showAlert('Success!', 'Account created successfully. You can now login.', 'success', [
+        { text: 'Go to Login', onPress: () => router.replace('/login') }
+      ]);
+    } catch (error: any) {
+      showAlert('Connection Error', error.message || 'Cannot connect to server.', 'error');
+    } finally {
+      setIsLoading(false);
+    }
+  };
 
   return (
-    <KeyboardAvoidingView style={styles.container} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
-      <ScrollView contentContainerStyle={styles.scrollContainer} showsVerticalScrollIndicator={false}>
+
+    <View style={[styles.container, { paddingBottom: Math.max(insets.bottom, 15) }]}>
+      
+      <ScrollView 
+       
+         contentContainerStyle={[
+             styles.scrollContainer, 
+             { paddingBottom: keyboardHeight > 0 ? keyboardHeight + 30 : 0 }
+         ]} 
+         showsVerticalScrollIndicator={false}
+         keyboardShouldPersistTaps="handled"
+      >
         <Animated.View style={[styles.innerContainer, { opacity: fadeAnim, transform: [{ translateY: slideAnim }] }]}>
           
           <View style={styles.headerContainer}>
@@ -140,7 +166,6 @@ export default function SignupScreen() {
         </Animated.View>
       </ScrollView>
 
-      {/* Generic Custom Alert Modal */}
       <Modal visible={customAlert.visible} transparent={true} animationType="fade">
         <View style={styles.customAlertOverlay}>
           <View style={styles.customAlertBox}>
@@ -162,13 +187,13 @@ export default function SignupScreen() {
         </View>
       </Modal>
 
-    </KeyboardAvoidingView>
+    </View>
   );
 }
 
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: '#020617' },
-  scrollContainer: { flexGrow: 1, justifyContent: 'center' },
+  scrollContainer: { flexGrow: 1, justifyContent: 'center' }, 
   innerContainer: { padding: 25 },
   headerContainer: { marginBottom: 35, marginTop: 20 },
   title: { fontSize: 32, fontWeight: '900', color: '#f8fafc', marginBottom: 8, letterSpacing: 0.5 },
@@ -185,7 +210,6 @@ const styles = StyleSheet.create({
   linkText: { color: '#94a3b8', textAlign: 'center', fontSize: 14 },
   linkTextBold: { color: '#10b981', fontWeight: 'bold' },
 
-  // Custom Alert Styles
   customAlertOverlay: { flex: 1, backgroundColor: 'rgba(0,0,0,0.7)', justifyContent: 'center', alignItems: 'center', padding: 20 },
   customAlertBox: { backgroundColor: '#1e293b', padding: 25, borderRadius: 20, width: '100%', maxWidth: 320, alignItems: 'center', borderWidth: 1, borderColor: '#334155', shadowColor: '#000', shadowOffset: {width: 0, height: 8}, shadowOpacity: 0.4, shadowRadius: 15, elevation: 10 },
   alertIconBg: { padding: 12, borderRadius: 50, marginBottom: 15 },

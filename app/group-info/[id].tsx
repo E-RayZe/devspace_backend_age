@@ -104,10 +104,10 @@ export default function GroupInfoScreen() {
   const isMeCoAdmin = chatDetails.coAdmins?.some((admin: any) => admin._id === currentUser?._id);
   const isAnyAdmin = isMeMainAdmin || isMeCoAdmin;
 
-  // 👇 NAYA: Dynamic Header Title
+
   const chatDisplayName = chatDetails.isGroupChat ? chatDetails.chatName : 'Direct Message';
 
-  // 👇 NAYA: Pura Top Section ab ListHeaderComponent me aayega taaki pura page smooth scroll kare
+
   const renderHeader = () => (
     <View>
       <View style={styles.groupHeaderInfo}>

@@ -1,5 +1,5 @@
 import React, { useEffect, useState, useRef, memo, useCallback } from 'react';
-import { View, Text, TextInput, TouchableOpacity, StyleSheet, FlatList, ActivityIndicator, KeyboardAvoidingView, Platform, Keyboard, Modal, ScrollView, LayoutAnimation, UIManager, Vibration } from 'react-native';
+import { View, Text, TextInput, TouchableOpacity, StyleSheet, FlatList, ActivityIndicator, Platform, Keyboard, Modal, ScrollView, LayoutAnimation, UIManager, Vibration } from 'react-native';
 import { useLocalSearchParams, router } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { API_URL } from '@/constants/api';
@@ -7,6 +7,9 @@ import { getToken } from '@/constants/authStorage';
 import io from 'socket.io-client';
 import { Swipeable, GestureHandlerRootView } from 'react-native-gesture-handler';
 import * as Clipboard from 'expo-clipboard';
+
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { StatusBar } from 'expo-status-bar';
 
 if (Platform.OS === 'android' && UIManager.setLayoutAnimationEnabledExperimental) {
   UIManager.setLayoutAnimationEnabledExperimental(true);
@@ -17,9 +20,26 @@ var socket: any;
 
 type AlertButton = { text: string; onPress?: () => void; isDestructive?: boolean; isCancel?: boolean };
 
-// ==========================================
-// 🚀 HELPER FUNCTIONS OUTSIDE
-// ==========================================
+
+const isSameDay = (d1: string, d2: string) => {
+  if (!d1 || !d2) return false;
+  const date1 = new Date(d1);
+  const date2 = new Date(d2);
+  return date1.toDateString() === date2.toDateString();
+};
+
+const formatDateSeparator = (dateString: string) => {
+  const date = new Date(dateString);
+  const today = new Date();
+  const yesterday = new Date(today);
+  yesterday.setDate(yesterday.getDate() - 1);
+
+  if (date.toDateString() === today.toDateString()) return "Today";
+  if (date.toDateString() === yesterday.toDateString()) return "Yesterday";
+  return date.toLocaleDateString('en-US', { day: 'numeric', month: 'short', year: 'numeric' });
+};
+
+
 const renderFormattedText = (text: string, isMyMsg?: boolean) => {
   const parts = text.split(/(```[\s\S]*?```)/g);
   return parts.map((part, index) => {
@@ -59,9 +79,7 @@ const renderLeftActions = () => (
   <View style={styles.replyActionBox}><Ionicons name="arrow-undo" size={24} color="#38bdf8" /></View>
 );
 
-// ==========================================
-// 🚀 MEMOIZED MESSAGE ITEM
-// ==========================================
+
 const MessageItem = memo(({ item, currentUser, isGroup, isAdmin, isOneOnOne, onSwipe, onLongPress, registerSwipeable }: any) => {
   if (!item.sender) {
     const { botName, cleanedContent, iconName } = parseBotContent(item.content);
@@ -78,9 +96,8 @@ const MessageItem = memo(({ item, currentUser, isGroup, isAdmin, isOneOnOne, onS
     );
   }
 
-  const isMyMessage = item.sender?._id === currentUser?._id;
+  const isMyMessage = currentUser && item.sender?._id === currentUser?._id;
   const timeString = item.createdAt ? new Date(item.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
-  
   const canDelete = isMyMessage || isOneOnOne || isAdmin;
 
   return (
@@ -89,6 +106,10 @@ const MessageItem = memo(({ item, currentUser, isGroup, isAdmin, isOneOnOne, onS
       renderLeftActions={renderLeftActions} 
       onSwipeableOpen={() => onSwipe(item)}
       friction={2}
+      
+      // 👇 NAYA FIX: Scrolling ab ekdum smooth ho jayegi
+      activeOffsetX={[-30, 30]} // Deliberate 30px swipe karne par hi reply trigger hoga
+      failOffsetY={[-15, 15]}   // Halke se vertical scroll hote hi swipe turant cancel ho jayega
     >
       <TouchableOpacity 
         style={[styles.messageWrapper, isMyMessage ? styles.myMessageWrapper : styles.theirMessageWrapper]}
@@ -117,14 +138,16 @@ const MessageItem = memo(({ item, currentUser, isGroup, isAdmin, isOneOnOne, onS
       </TouchableOpacity>
     </Swipeable>
   );
-}, (prevProps, nextProps) => prevProps.item._id === nextProps.item._id);
+}, (prevProps, nextProps) => {
+  return prevProps.item._id === nextProps.item._id && prevProps.currentUser?._id === nextProps.currentUser?._id;
+});
 
 
-// ==========================================
-// MAIN COMPONENT
-// ==========================================
+
 export default function ChatScreen() {
   const { id, name } = useLocalSearchParams<{ id: string, name?: string }>();
+  const insets = useSafeAreaInsets();
+
   const [messages, setMessages] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [newMessage, setNewMessage] = useState('');
@@ -150,23 +173,43 @@ export default function ChatScreen() {
   const [apiStatus, setApiStatus] = useState<number | null>(null);
   const [apiLoading, setApiLoading] = useState(false);
 
+  const [keyboardHeight, setKeyboardHeight] = useState(0);
+
+  useEffect(() => {
+    const showEvent = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
+    const hideEvent = Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide';
+
+    const showSubscription = Keyboard.addListener(showEvent, (e) => {
+      setKeyboardHeight(e.endCoordinates.height);
+    });
+    
+    const hideSubscription = Keyboard.addListener(hideEvent, () => {
+      setKeyboardHeight(0);
+    });
+
+    return () => {
+      showSubscription.remove();
+      hideSubscription.remove();
+    };
+  }, []);
+
   useEffect(() => {
     if (!id) return;
-    fetchChatDetails();
-    fetchMessages();
-    setupUserAndSocket();
-    markAsRead(); // 👇 NAYA: Room khulte hi backend ko bolo ki messages padh liye
+    const initChat = async () => {
+      await setupUserAndSocket();
+      await fetchChatDetails();
+      await fetchMessages();
+      markAsRead();
+    };
+    initChat();
     return () => { if (socket) socket.disconnect(); };
   }, [id]);
 
-  // 👇 NAYA FUNCTION: Mark messages as read via API
   const markAsRead = async () => {
     try {
         const token = await getToken();
-        await fetch(`${API_URL}/message/read/${id}`, {
-            method: 'PUT', headers: { Authorization: `Bearer ${token}` }
-        });
-    } catch(e) { console.log("Mark as read failed", e); }
+        await fetch(`${API_URL}/message/read/${id}`, { method: 'PUT', headers: { Authorization: `Bearer ${token}` } });
+    } catch(e) {}
   }
 
   const fetchChatDetails = async () => {
@@ -174,7 +217,7 @@ export default function ChatScreen() {
       const token = await getToken();
       const res = await fetch(`${API_URL}/chat/${id}`, { headers: { Authorization: `Bearer ${token}` }});
       if (res.ok) setChatInfo(await res.json());
-    } catch (error) { console.log(error); }
+    } catch (error) {}
   };
 
   const setupUserAndSocket = async () => {
@@ -193,7 +236,7 @@ export default function ChatScreen() {
               if (id === newMessageRecieved.chat?._id) {
                 LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
                 setMessages((prev) => [...prev, newMessageRecieved]);
-                markAsRead(); // 👇 NAYA: Agar active chat me naya message aaye to usko read maano
+                markAsRead();
               }
           });
           socket.on("message deleted", (deletedMsgId: string) => {
@@ -201,7 +244,7 @@ export default function ChatScreen() {
               setMessages((prev) => prev.filter(msg => msg._id !== deletedMsgId));
           });
       }
-    } catch (error) { console.log(error); }
+    } catch (error) {}
   };
 
   const fetchMessages = async () => {
@@ -212,7 +255,7 @@ export default function ChatScreen() {
         LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
         setMessages(await res.json());
       }
-    } catch (error) { console.log(error); } 
+    } catch (error) {} 
     finally { setLoading(false); }
   };
 
@@ -220,10 +263,8 @@ export default function ChatScreen() {
     const tempMsgText = customText || newMessage;
     if (!tempMsgText.trim()) return;
     const tempReplyId = replyingTo ? replyingTo._id : null;
-    
     if (!customText) setNewMessage('');
     setReplyingTo(null);
-    
     try {
       const token = await getToken();
       const res = await fetch(`${API_URL}/message`, {
@@ -237,7 +278,7 @@ export default function ChatScreen() {
         LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
         setMessages((prev) => [...prev, data]); 
       }
-    } catch (error) { console.log(error); }
+    } catch (error) {}
   };
 
   const handleCopyMessage = async () => {
@@ -251,13 +292,9 @@ export default function ChatScreen() {
   const handleDeleteMessage = async () => {
     const msgId = messageMenu.msgId;
     setMessageMenu({ visible: false, msgId: '', content: '', canDelete: false });
-    
     try {
       const token = await getToken();
-      const res = await fetch(`${API_URL}/message/${msgId}`, {
-        method: 'DELETE', headers: { Authorization: `Bearer ${token}` }
-      });
-      
+      const res = await fetch(`${API_URL}/message/${msgId}`, { method: 'DELETE', headers: { Authorization: `Bearer ${token}` } });
       if (res.ok) {
         LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
         setMessages(prev => prev.filter(msg => msg._id !== msgId));
@@ -269,16 +306,8 @@ export default function ChatScreen() {
     } catch (error) { showAlert("Error", "Network error while deleting.", "error"); }
   };
 
-  const handleReplySwipe = useCallback((item: any) => {
-    setReplyingTo(item);
-    inputRef.current?.focus();
-    if(swipeableRefs.current[item._id]) { swipeableRefs.current[item._id]?.close(); }
-  }, []);
-
-  const handleLongPress = useCallback((item: any, canDelete: boolean) => {
-    Vibration.vibrate(40);
-    setMessageMenu({ visible: true, msgId: item._id, content: item.content, canDelete });
-  }, []);
+  const handleReplySwipe = useCallback((item: any) => { setReplyingTo(item); inputRef.current?.focus(); if(swipeableRefs.current[item._id]) { swipeableRefs.current[item._id]?.close(); } }, []);
+  const handleLongPress = useCallback((item: any, canDelete: boolean) => { Vibration.vibrate(40); setMessageMenu({ visible: true, msgId: item._id, content: item.content, canDelete }); }, []);
 
   const handleTestApi = async () => {
     if (!apiUrlInput) return showAlert("Error", "Please enter a valid URL", "warning");
@@ -289,10 +318,8 @@ export default function ChatScreen() {
       const res = await fetch(apiUrlInput, options);
       setApiStatus(res.status);
       const textResponse = await res.text();
-      try { setApiResponse(JSON.stringify(JSON.parse(textResponse), null, 2)); } 
-      catch (e) { setApiResponse(textResponse); }
-    } catch (error: any) { setApiStatus(500); setApiResponse(error.message || "Failed to fetch."); } 
-    finally { setApiLoading(false); }
+      try { setApiResponse(JSON.stringify(JSON.parse(textResponse), null, 2)); } catch (e) { setApiResponse(textResponse); }
+    } catch (error: any) { setApiStatus(500); setApiResponse(error.message || "Failed to fetch."); } finally { setApiLoading(false); }
   };
 
   const shareApiResult = () => {
@@ -303,15 +330,24 @@ export default function ChatScreen() {
     setIsApiModalVisible(false);
   };
 
-  // Dynamic Admin Calculation Check
   const isMainAdmin = chatInfo?.groupAdmin?._id === currentUser?._id || chatInfo?.groupAdmin === currentUser?._id;
   const isCoAdmin = chatInfo?.coAdmins?.some((admin: any) => (admin._id || admin) === currentUser?._id);
   const isAdmin = isMainAdmin || isCoAdmin;
   const isOneOnOne = !chatInfo?.isGroupChat;
 
+  const scrollToBottom = () => {
+    if (messages.length > 0 && flatListRef.current) {
+        flatListRef.current.scrollToEnd({ animated: false });
+    }
+  };
+
+  useEffect(() => {
+    setTimeout(scrollToBottom, 50); 
+  }, [messages]);
+
   const renderChatBody = () => (
-    <GestureHandlerRootView style={{ flex: 1 }}>
-      {loading ? <ActivityIndicator size="large" color="#38bdf8" style={{ flex: 1 }} /> : (
+    <GestureHandlerRootView style={{ flex: 1, backgroundColor: '#020617' }}>
+      {loading || !currentUser ? <ActivityIndicator size="large" color="#38bdf8" style={{ flex: 1 }} /> : (
         <FlatList
           ref={flatListRef} 
           data={messages} 
@@ -320,23 +356,36 @@ export default function ChatScreen() {
           maxToRenderPerBatch={10}
           windowSize={10}
           removeClippedSubviews={true}
-          renderItem={({item}) => (
-            <MessageItem 
-              item={item} 
-              currentUser={currentUser} 
-              isGroup={chatInfo?.isGroupChat} 
-              isAdmin={isAdmin}
-              isOneOnOne={isOneOnOne}
-              onSwipe={handleReplySwipe} 
-              onLongPress={handleLongPress}
-              registerSwipeable={(ref: any) => swipeableRefs.current[item._id] = ref}
-            />
-          )}
+          onContentSizeChange={scrollToBottom}
+          onLayout={scrollToBottom}
+
+          renderItem={({item, index}) => {
+            const prevItem = index > 0 ? messages[index - 1] : null;
+            const showDateSeparator = !prevItem || !isSameDay(item.createdAt, prevItem.createdAt);
+
+            return (
+              <View>
+                {showDateSeparator && (
+                  <View style={styles.dateHeaderContainer}>
+                    <Text style={styles.dateHeaderText}>{formatDateSeparator(item.createdAt)}</Text>
+                  </View>
+                )}
+                <MessageItem 
+                  item={item} 
+                  currentUser={currentUser} 
+                  isGroup={chatInfo?.isGroupChat} 
+                  isAdmin={isAdmin}
+                  isOneOnOne={isOneOnOne}
+                  onSwipe={handleReplySwipe} 
+                  onLongPress={handleLongPress}
+                  registerSwipeable={(ref: any) => swipeableRefs.current[item._id] = ref}
+                />
+              </View>
+            )
+          }}
           contentContainerStyle={{ padding: 15, paddingBottom: 10 }}
           keyboardShouldPersistTaps="handled" 
           keyboardDismissMode="interactive"   
-          onContentSizeChange={() => flatListRef.current?.scrollToEnd({ animated: true })} 
-          onLayout={() => flatListRef.current?.scrollToEnd({ animated: false })}
         />
       )}
 
@@ -352,7 +401,7 @@ export default function ChatScreen() {
         </View>
       )}
 
-      <View style={styles.inputContainer}>
+      <View style={[styles.inputContainer, { paddingBottom: Math.max(insets.bottom, 15) }]}>
         <TextInput 
           ref={inputRef} style={styles.input} placeholder="Type a message..." placeholderTextColor="#64748b" 
           value={newMessage} onChangeText={setNewMessage} multiline 
@@ -366,6 +415,8 @@ export default function ChatScreen() {
 
   return (
     <View style={styles.container}>
+      <StatusBar style="light" backgroundColor="#0f172a" translucent={false} />
+
       <View style={styles.header}>
         <TouchableOpacity onPress={() => router.back()} style={styles.backBtn} activeOpacity={0.7}>
           <Ionicons name="arrow-back" size={24} color="#fff" />
@@ -385,27 +436,19 @@ export default function ChatScreen() {
         </View>
       </View>
 
-      {Platform.OS === 'ios' ? (
-        <KeyboardAvoidingView style={{ flex: 1, backgroundColor: '#020617' }} behavior="padding" keyboardVerticalOffset={10}>
-          {renderChatBody()}
-        </KeyboardAvoidingView>
-      ) : (
-        <View style={{ flex: 1, backgroundColor: '#020617' }}>
-          {renderChatBody()}
-        </View>
-      )}
+      <View style={{ flex: 1, backgroundColor: '#020617' }}>
+        {renderChatBody()}
+      </View>
 
-      {/* 🌟 PREMIUM MINI MESSAGE MENU (Dynamic Permissions) */}
+      <View style={{ height: keyboardHeight, backgroundColor: '#0f172a' }} />
+
       <Modal visible={messageMenu.visible} animationType="fade" transparent={true}>
         <TouchableOpacity style={styles.miniMenuOverlay} activeOpacity={1} onPress={() => setMessageMenu({visible: false, msgId: '', content: '', canDelete: false})}>
           <View style={styles.miniMenuBox}>
-            
-            {/* Copy Button (Always visible) */}
             <TouchableOpacity style={styles.miniMenuBtn} onPress={handleCopyMessage}>
               <Ionicons name="copy-outline" size={20} color="#f8fafc" />
               <Text style={[styles.miniMenuBtnText, {color: '#f8fafc'}]}>Copy Message</Text>
             </TouchableOpacity>
-
             {messageMenu.canDelete && (
               <>
                 <View style={styles.miniMenuDivider} />
@@ -415,70 +458,35 @@ export default function ChatScreen() {
                 </TouchableOpacity>
               </>
             )}
-
           </View>
         </TouchableOpacity>
       </Modal>
 
       <Modal visible={customAlert.visible} transparent={true} animationType="fade">
-        <View style={styles.customAlertOverlay}>
-          <View style={styles.customAlertBox}>
-            <View style={[styles.alertIconBg, customAlert.type === 'error' ? { backgroundColor: 'rgba(239, 68, 68, 0.1)' } : customAlert.type === 'success' ? { backgroundColor: 'rgba(16, 185, 129, 0.1)' } : customAlert.type === 'warning' ? { backgroundColor: 'rgba(251, 191, 36, 0.1)' } : { backgroundColor: 'rgba(56, 189, 248, 0.1)' }]}>
-                <Ionicons name={customAlert.type === 'error' ? "close" : customAlert.type === 'success' ? "checkmark" : customAlert.type === 'warning' ? "warning" : "information"} size={28} color={customAlert.type === 'error' ? "#ef4444" : customAlert.type === 'success' ? "#10b981" : customAlert.type === 'warning' ? "#fbbf24" : "#38bdf8"} />
-            </View>
-            <Text style={styles.customAlertTitle}>{customAlert.title}</Text>
-            <Text style={styles.customAlertMessage}>{customAlert.message}</Text>
-            <View style={styles.customAlertBtnRow}>
-              {customAlert.buttons ? (
-                customAlert.buttons.map((btn, idx) => (
-                  <TouchableOpacity key={idx} style={[styles.customAlertBtn, btn.isDestructive ? styles.alertBtnDestructive : btn.isCancel ? styles.alertBtnCancel : styles.alertBtnPrimary]} onPress={() => { hideAlert(); if (btn.onPress) btn.onPress(); }}><Text style={styles.customAlertBtnText}>{btn.text}</Text></TouchableOpacity>
-                ))
-              ) : (
-                <TouchableOpacity style={[styles.customAlertBtn, styles.alertBtnPrimary]} onPress={hideAlert}><Text style={styles.customAlertBtnText}>Okay</Text></TouchableOpacity>
-              )}
-            </View>
-          </View>
-        </View>
+        <View style={styles.customAlertOverlay}><View style={styles.customAlertBox}><View style={[styles.alertIconBg, customAlert.type === 'error' ? { backgroundColor: 'rgba(239, 68, 68, 0.1)' } : customAlert.type === 'success' ? { backgroundColor: 'rgba(16, 185, 129, 0.1)' } : customAlert.type === 'warning' ? { backgroundColor: 'rgba(251, 191, 36, 0.1)' } : { backgroundColor: 'rgba(56, 189, 248, 0.1)' }]}><Ionicons name={customAlert.type === 'error' ? "close" : customAlert.type === 'success' ? "checkmark" : customAlert.type === 'warning' ? "warning" : "information"} size={28} color={customAlert.type === 'error' ? "#ef4444" : customAlert.type === 'success' ? "#10b981" : customAlert.type === 'warning' ? "#fbbf24" : "#38bdf8"} /></View><Text style={styles.customAlertTitle}>{customAlert.title}</Text><Text style={styles.customAlertMessage}>{customAlert.message}</Text><View style={styles.customAlertBtnRow}>{customAlert.buttons ? ( customAlert.buttons.map((btn, idx) => ( <TouchableOpacity key={idx} style={[styles.customAlertBtn, btn.isDestructive ? styles.alertBtnDestructive : btn.isCancel ? styles.alertBtnCancel : styles.alertBtnPrimary]} onPress={() => { hideAlert(); if (btn.onPress) btn.onPress(); }}><Text style={styles.customAlertBtnText}>{btn.text}</Text></TouchableOpacity> )) ) : ( <TouchableOpacity style={[styles.customAlertBtn, styles.alertBtnPrimary]} onPress={hideAlert}><Text style={styles.customAlertBtnText}>Okay</Text></TouchableOpacity> )}</View></View></View>
       </Modal>
 
       <Modal visible={isApiModalVisible} animationType="slide" transparent={true}>
         <View style={styles.modalContainer}>
           <View style={styles.modalContent}>
             <View style={styles.modalHeaderClose}>
-              <View style={{flexDirection: 'row', alignItems: 'center'}}>
-                <Ionicons name="flash" size={24} color="#fbbf24" style={{marginRight: 8}} />
-                <Text style={styles.apiModalTitle}>API Tester</Text>
-              </View>
+              <View style={{flexDirection: 'row', alignItems: 'center'}}><Ionicons name="flash" size={24} color="#fbbf24" style={{marginRight: 8}} /><Text style={styles.apiModalTitle}>API Tester</Text></View>
               <TouchableOpacity onPress={() => setIsApiModalVisible(false)}><Ionicons name="close-circle" size={28} color="#475569" /></TouchableOpacity>
             </View>
             <ScrollView showsVerticalScrollIndicator={false}>
               <View style={styles.methodRow}>
                 {['GET', 'POST', 'PUT', 'DELETE'].map((method) => (
-                  <TouchableOpacity key={method} style={[styles.methodBtn, apiMethod === method && styles.methodBtnActive]} onPress={() => setApiMethod(method)}>
-                    <Text style={[styles.methodBtnText, apiMethod === method && {color: '#fff'}]}>{method}</Text>
-                  </TouchableOpacity>
+                  <TouchableOpacity key={method} style={[styles.methodBtn, apiMethod === method && styles.methodBtnActive]} onPress={() => setApiMethod(method)}><Text style={[styles.methodBtnText, apiMethod === method && {color: '#fff'}]}>{method}</Text></TouchableOpacity>
                 ))}
               </View>
               <TextInput style={styles.apiInput} placeholder="Endpoint URL (https://...)" placeholderTextColor="#64748b" value={apiUrlInput} onChangeText={setApiUrlInput} autoCapitalize="none" />
-              {(apiMethod === 'POST' || apiMethod === 'PUT') && (
-                <TextInput style={[styles.apiInput, { height: 100, textAlignVertical: 'top', fontFamily: Platform.OS === 'ios' ? 'Courier' : 'monospace' }]} placeholder={`{\n  "key": "value"\n}`} placeholderTextColor="#64748b" value={apiBody} onChangeText={setApiBody} multiline />
-              )}
-              <TouchableOpacity style={styles.executeBtn} onPress={handleTestApi} disabled={apiLoading}>
-                {apiLoading ? <ActivityIndicator size="small" color="#fff" /> : <Text style={styles.executeBtnText}>Send Request 🚀</Text>}
-              </TouchableOpacity>
+              {(apiMethod === 'POST' || apiMethod === 'PUT') && ( <TextInput style={[styles.apiInput, { height: 100, textAlignVertical: 'top', fontFamily: Platform.OS === 'ios' ? 'Courier' : 'monospace' }]} placeholder={`{\n  "key": "value"\n}`} placeholderTextColor="#64748b" value={apiBody} onChangeText={setApiBody} multiline /> )}
+              <TouchableOpacity style={styles.executeBtn} onPress={handleTestApi} disabled={apiLoading}>{apiLoading ? <ActivityIndicator size="small" color="#fff" /> : <Text style={styles.executeBtnText}>Send Request 🚀</Text>}</TouchableOpacity>
               {apiStatus !== null && (
                 <View style={styles.apiResponseContainer}>
-                  <View style={styles.apiResponseHeader}>
-                    <Text style={styles.apiResponseHeaderText}>Response</Text>
-                    <Text style={[styles.apiResponseStatus, apiStatus >= 200 && apiStatus < 300 ? {color: '#10b981'} : {color: '#ef4444'}]}>Status: {apiStatus}</Text>
-                  </View>
-                  <ScrollView style={styles.apiResponseBodyBox} nestedScrollEnabled={true}>
-                    <Text style={styles.apiResponseText}>{apiResponse}</Text>
-                  </ScrollView>
-                  <TouchableOpacity style={styles.apiShareBtn} onPress={shareApiResult}>
-                    <Ionicons name="share-social" size={18} color="#fff" style={{marginRight: 6}} />
-                    <Text style={styles.apiShareBtnText}>Share Result</Text>
-                  </TouchableOpacity>
+                  <View style={styles.apiResponseHeader}><Text style={styles.apiResponseHeaderText}>Response</Text><Text style={[styles.apiResponseStatus, apiStatus >= 200 && apiStatus < 300 ? {color: '#10b981'} : {color: '#ef4444'}]}>Status: {apiStatus}</Text></View>
+                  <ScrollView style={styles.apiResponseBodyBox} nestedScrollEnabled={true}><Text style={styles.apiResponseText}>{apiResponse}</Text></ScrollView>
+                  <TouchableOpacity style={styles.apiShareBtn} onPress={shareApiResult}><Ionicons name="share-social" size={18} color="#fff" style={{marginRight: 6}} /><Text style={styles.apiShareBtnText}>Share Result</Text></TouchableOpacity>
                 </View>
               )}
             </ScrollView>
@@ -500,6 +508,9 @@ const styles = StyleSheet.create({
   headerRightActions: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   headerIconBtn: { padding: 8, backgroundColor: '#1e293b', borderRadius: 10, borderWidth: 1, borderColor: '#334155' },
   
+  dateHeaderContainer: { alignItems: 'center', marginVertical: 15 },
+  dateHeaderText: { backgroundColor: '#1e293b', color: '#94a3b8', fontSize: 11, fontWeight: 'bold', paddingVertical: 4, paddingHorizontal: 12, borderRadius: 12, overflow: 'hidden' },
+
   messageWrapper: { flexDirection: 'row', marginBottom: 15, alignItems: 'flex-end' },
   myMessageWrapper: { justifyContent: 'flex-end' },
   theirMessageWrapper: { justifyContent: 'flex-start' },

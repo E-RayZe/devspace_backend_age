@@ -1,12 +1,16 @@
 import 'react-native-get-random-values'; 
-import { View, Text, StyleSheet, TouchableOpacity, FlatList, ActivityIndicator, TextInput, KeyboardAvoidingView, Platform, ScrollView, Switch, Modal, BackHandler } from 'react-native';
+import { View, Text, StyleSheet, TouchableOpacity, FlatList, ActivityIndicator, TextInput, Platform, ScrollView, Switch, Modal, BackHandler, Animated, Keyboard } from 'react-native';
 import { useEffect, useState, useRef } from 'react';
 import { Ionicons } from '@expo/vector-icons';
 import { API_URL } from '@/constants/api';
 import { getToken } from '@/constants/authStorage';
 import io from 'socket.io-client';
 import CryptoJS from 'crypto-js';
-import * as Clipboard from 'expo-clipboard'; // 👈 Needed for Copy Snippets
+import * as Clipboard from 'expo-clipboard';
+import { StatusBar } from 'expo-status-bar';
+
+// 👇 SafeAreaInsets for dynamic status bar height
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 const ENDPOINT = API_URL.replace('/api', '');
 let socket: any;
@@ -52,14 +56,18 @@ let ACTIVE_KEY = null;
 let isAuthenticated = false;
 let isSafeModeDisabled = false; 
 
+// Main Login Brute Force Trackers
 let failedAttempts = 0; 
 let lockUntil = 0;      
+
+// Safe Mode Brute Force Trackers
 let safeModeFailedAttempts = 0;
 let safeModeLockUntil = 0;
 
 const activeTerminals = {}; 
 const BLOCKED_COMMANDS = ['rm', 'del', 'format', 'mkfs', 'shutdown', 'reboot', 'kill', 'taskkill'];
 
+// 🛡️ AES-256 ENCRYPTION
 const encrypt = (text, key) => CryptoJS.AES.encrypt(text, key).toString();
 const decrypt = (cipherText, key) => {
     try {
@@ -80,23 +88,37 @@ socket.on("connect", () => {
 
 socket.on("ping-agent", () => socket.emit("pong-agent", USER_ID));
 
+// ==========================================
+// 🛑 MAIN LOGIN BRUTE FORCE LOGIC
+// ==========================================
 socket.on("check-pin", (data) => {
     if (Date.now() < lockUntil) {
         const waitMins = Math.ceil((lockUntil - Date.now()) / 60000);
+        console.log(\`🚨 [BLOCKED] Login locked for \${waitMins} mins.\`);
         return socket.emit("pin-result", { userId: USER_ID, success: false, locked: true, waitTime: waitMins });
     }
+
     if (data.pin === PENDING_PIN) {
         isAuthenticated = true;
         failedAttempts = 0;
         isSafeModeDisabled = false; 
         ACTIVE_KEY = PENDING_PIN;   
+        
+        // Generate new PIN for next refresh/reconnect
         PENDING_PIN = Math.floor(100000 + Math.random() * 900000).toString(); 
+        
+        console.log("\\n🟢 Mobile App Authenticated Successfully!");
+        console.log(\`🔄 NEXT CONNECTION PIN (if app refreshes): \${PENDING_PIN}\`);
         socket.emit("pin-result", { userId: USER_ID, success: true });
     } else {
         failedAttempts++;
+        console.log(\`🔴 Failed login attempt (\${failedAttempts}/3) with PIN: \${data.pin}\`);
+        
         if (failedAttempts >= 3) {
-            lockUntil = Date.now() + 5 * 60 * 1000; 
+            lockUntil = Date.now() + 5 * 60 * 1000; // 5 Mins Lock
             PENDING_PIN = Math.floor(100000 + Math.random() * 900000).toString(); 
+            console.log("\\n🚨 AGENT LOGIN LOCKED DOWN FOR 5 MINUTES!");
+            console.log(\`🔄 Old PIN is discarded. NEW PIN after lockout: \${PENDING_PIN}\`);
             socket.emit("pin-result", { userId: USER_ID, success: false, locked: true, waitTime: 5 });
         } else {
             socket.emit("pin-result", { userId: USER_ID, success: false });
@@ -104,22 +126,37 @@ socket.on("check-pin", (data) => {
     }
 });
 
+// ==========================================
+// 🛑 SAFE MODE BRUTE FORCE LOGIC
+// ==========================================
 socket.on("verify-safe-mode", (data) => {
     if (!isAuthenticated) return;
+
     if (Date.now() < safeModeLockUntil) {
         const waitMins = Math.ceil((safeModeLockUntil - Date.now()) / 60000);
+        console.log(\`🚨 [BLOCKED] Safe Mode toggle locked for \${waitMins} mins.\`);
         return socket.emit("safe-mode-result", { userId: USER_ID, success: false, locked: true, waitTime: waitMins });
     }
+
     if (data.pin === SAFE_MODE_PIN) {
         isSafeModeDisabled = true;
         safeModeFailedAttempts = 0;
+        
+        // Generate new safe mode PIN for next use
         SAFE_MODE_PIN = Math.floor(100000 + Math.random() * 900000).toString();
+        
+        console.log("\\n🔓 Safe Mode Disabled! Dangerous commands and file edits are allowed.");
+        console.log(\`🔄 NEXT SAFE MODE PIN (if toggled ON/OFF again): \${SAFE_MODE_PIN}\`);
         socket.emit("safe-mode-result", { userId: USER_ID, success: true });
     } else {
         safeModeFailedAttempts++;
+        console.log(\`🔴 Failed Safe Mode PIN attempt (\${safeModeFailedAttempts}/3) with PIN: \${data.pin}\`);
+        
         if (safeModeFailedAttempts >= 3) {
-            safeModeLockUntil = Date.now() + 5 * 60 * 1000; 
+            safeModeLockUntil = Date.now() + 5 * 60 * 1000; // 5 Mins Lock
             SAFE_MODE_PIN = Math.floor(100000 + Math.random() * 900000).toString();
+            console.log("\\n🚨 SAFE MODE TOGGLE LOCKED FOR 5 MINUTES!");
+            console.log(\`🔄 Old Safe Mode PIN discarded. NEW SAFE MODE PIN after lockout: \${SAFE_MODE_PIN}\`);
             socket.emit("safe-mode-result", { userId: USER_ID, success: false, locked: true, waitTime: 5 });
         } else {
             socket.emit("safe-mode-result", { userId: USER_ID, success: false });
@@ -127,6 +164,9 @@ socket.on("verify-safe-mode", (data) => {
     }
 });
 
+// ==========================================
+// 📁 FILE EXPLORER (LIVE SYNC)
+// ==========================================
 let dirWatcher = null, dirTimer = null, fileWatcher = null, fileTimer = null, isMobileSaving = false;
 
 const sendTreeToMobile = (requestPath) => {
@@ -137,7 +177,8 @@ const sendTreeToMobile = (requestPath) => {
         const tree = items.filter(item => !['node_modules', '.git', '.expo'].includes(item)).map(item => {
             const fullPath = path.join(targetPath, item);
             try {
-                return { name: item, isDirectory: fs.statSync(fullPath).isDirectory(), path: requestPath ? path.join(requestPath, item).replace(/\\\\/g, '/') : item };
+                const isDirectory = fs.statSync(fullPath).isDirectory();
+                return { name: item, isDirectory, path: requestPath ? path.join(requestPath, item).replace(/\\\\/g, '/') : item };
             } catch (e) { return null; }
         }).filter(Boolean);
         tree.sort((a, b) => (b.isDirectory === a.isDirectory ? a.name.localeCompare(b.name) : b.isDirectory ? 1 : -1));
@@ -150,7 +191,11 @@ socket.on("get-file-tree", (requestPath) => {
     sendTreeToMobile(requestPath); 
     const targetPath = requestPath ? path.join(WORKSPACE_DIR, requestPath) : WORKSPACE_DIR;
     if(dirWatcher) { dirWatcher.close(); dirWatcher = null; }
-    try { if (fs.existsSync(targetPath)) { dirWatcher = fs.watch(targetPath, () => { clearTimeout(dirTimer); dirTimer = setTimeout(() => sendTreeToMobile(requestPath), 500); }); } } catch(e) { }
+    try {
+        if (fs.existsSync(targetPath)) {
+            dirWatcher = fs.watch(targetPath, () => { clearTimeout(dirTimer); dirTimer = setTimeout(() => sendTreeToMobile(requestPath), 500); });
+        }
+    } catch(e) { }
 });
 
 const sendFileToMobile = (filePath, fullPath) => {
@@ -164,7 +209,10 @@ socket.on("get-file-content", (filePath) => {
     if(!isAuthenticated) return;
     const fullPath = path.join(WORKSPACE_DIR, filePath.replace(/\\//g, path.sep));
     if(!fs.existsSync(fullPath)) return socket.emit("file-deleted-remotely", { userId: USER_ID, filePath });
+
+    console.log(\`\\n📄 [File Editor] Mobile opened file: \${filePath}\`);
     sendFileToMobile(filePath, fullPath);
+
     if(fileWatcher) { fileWatcher.close(); fileWatcher = null; }
     try {
         fileWatcher = fs.watch(fullPath, () => {
@@ -180,20 +228,32 @@ socket.on("get-file-content", (filePath) => {
 });
 
 socket.on("write-file-content", ({ filePath, content }) => {
-    if(!isAuthenticated || !isSafeModeDisabled) return;
+    if(!isAuthenticated) return;
+    
+    if(!isSafeModeDisabled) {
+        console.log(\`🛡️ BLOCKED File Save: \${filePath} (Safe Mode is ON)\`);
+        return; 
+    }
+
     try {
         const fullPath = path.join(WORKSPACE_DIR, filePath.replace(/\\//g, path.sep));
         isMobileSaving = true; 
         fs.writeFileSync(fullPath, content, "utf-8");
+        console.log(\`💾 [Saved] Mobile saved changes to: \${filePath}\`);
         socket.emit("file-saved", { userId: USER_ID, filePath });
         setTimeout(() => { isMobileSaving = false; }, 1000); 
     } catch (error) {}
 });
 
+// ==========================================
+// 🚀 SECURE TERMINAL (AES-256 + SAFE MODE)
+// ==========================================
 socket.on("execute-command", (data) => {
     if(!isAuthenticated) return;
+    
     const encryptedCmd = typeof data === 'string' ? data : data.command;
     const terminalId = data.terminalId || "term-1";
+
     if (!encryptedCmd) return; 
 
     const command = decrypt(encryptedCmd, ACTIVE_KEY);
@@ -201,13 +261,18 @@ socket.on("execute-command", (data) => {
 
     if (!isSafeModeDisabled) {
         const baseCmd = command.trim().split(' ').toLowerCase();
+        
         if (BLOCKED_COMMANDS.includes(baseCmd)) {
+            console.log(\`🛡️ BLOCKED Dangerous Command: \${command}\`);
             const blockedMsg = encrypt(\`\\r\\n[🛑 SAFE MODE ON] Command '\${baseCmd}' is blocked for security.\\r\\n\`, ACTIVE_KEY);
             return socket.emit("terminal-output", { userId: USER_ID, terminalId, output: blockedMsg });
         }
     }
 
+    console.log(\`\\n📱 [Terminal -> \${terminalId}]: \${command}\`);
+    
     socket.emit("terminal-output", { userId: USER_ID, terminalId, output: encrypt(\`\\r\\n$ \${command}\\r\\n\`, ACTIVE_KEY) });
+    
     const child = spawn(command, { shell: true, cwd: WORKSPACE_DIR });
     activeTerminals[terminalId] = child;
 
@@ -222,6 +287,7 @@ socket.on("execute-command", (data) => {
     });
 
     child.on("close", (code) => {
+        console.log(\`\\n🛑 [\${terminalId}] Process Exited (Code: \${code})\`); 
         socket.emit("terminal-output", { userId: USER_ID, terminalId, output: encrypt(\`\\r\\n[Process exited with code \${code}]\\r\\n\`, ACTIVE_KEY) });
         delete activeTerminals[terminalId]; 
     });
@@ -231,6 +297,7 @@ socket.on("stop-running-process", (terminalId = "term-default") => {
     if(!isAuthenticated) return;
     const processToKill = activeTerminals[terminalId];
     if (processToKill) {
+        console.log(\`\\n⚠️ Mobile ne [\${terminalId}] ko Kill (Ctrl+C) kar diya!\`);
         if (process.platform === "win32") exec(\`taskkill /PID \${processToKill.pid} /T /F\`);
         else processToKill.kill("SIGINT"); 
         socket.emit("terminal-output", { userId: USER_ID, terminalId, output: encrypt(\`\\r\\n[🛑 Process Killed by User]\\r\\n\`, ACTIVE_KEY) });
@@ -238,14 +305,30 @@ socket.on("stop-running-process", (terminalId = "term-default") => {
     }
 });
 
-socket.on("force-disconnect", () => process.exit(0));
-const handleShutdown = () => { socket.disconnect(); process.exit(0); };
+socket.on("force-disconnect", () => {
+    console.log("\\n🛑 Disconnected remotely by Mobile App.");
+    process.exit(0); 
+});
+
+const handleShutdown = () => {
+    console.log("\\n🛑 Shutting down DevSpace Agent... Disconnecting Mobile App.");
+    socket.disconnect(); 
+    process.exit(0);
+};
+
 process.on("SIGINT", handleShutdown);
 process.on("SIGHUP", handleShutdown);
 process.on("SIGTERM", handleShutdown);
 `;
 
 export default function VSCodeScreen() {
+  const insets = useSafeAreaInsets();
+
+  // Animation aur Keyboard track karne ke liye states
+  const fadeAnim = useRef(new Animated.Value(0)).current;
+  const slideAnim = useRef(new Animated.Value(30)).current;
+  const [keyboardHeight, setKeyboardHeight] = useState(0);
+
   const [currentUser, setCurrentUser] = useState<any>(null);
   const [isOnline, setIsOnline] = useState(false);
   const [activeTab, setActiveTab] = useState<'files' | 'terminal'>('files');
@@ -256,6 +339,12 @@ export default function VSCodeScreen() {
   const [secretKey, setSecretKey] = useState('');
   const [verifying, setVerifying] = useState(false);
 
+  // 👇 NAYA: Terminal Sync Ref Fix
+  const secretKeyRef = useRef(secretKey);
+  useEffect(() => {
+    secretKeyRef.current = secretKey;
+  }, [secretKey]);
+
   // 🛡️ SAFE MODE STATES
   const [isSafeMode, setIsSafeMode] = useState(true); 
   const [safeModeModalVisible, setSafeModeModalVisible] = useState(false);
@@ -264,7 +353,8 @@ export default function VSCodeScreen() {
   // 🌟 MODALS & ALERTS
   const [helpModalVisible, setHelpModalVisible] = useState(false);
   const [customAlert, setCustomAlert] = useState<{
-    visible: boolean; title: string; message: string; type: 'success' | 'error' | 'warning' | 'info'; buttons?: AlertButton[];
+    visible: boolean; title: string; message: string; type: 'success' | 'error' |
+    'warning' | 'info'; buttons?: AlertButton[];
   }>({ visible: false, title: '', message: '', type: 'info' });
 
   // 📁 EXPLORER & EDITOR STATES
@@ -274,7 +364,7 @@ export default function VSCodeScreen() {
   const [selectedFile, setSelectedFile] = useState<{name: string, path: string} | null>(null);
   const [fileContent, setFileContent] = useState('');
   const [isSaving, setIsSaving] = useState(false);
-  const [isWordWrap, setIsWordWrap] = useState(false); 
+  const [isWordWrap, setIsWordWrap] = useState(false);
 
   // ⏪ UNDO / REDO STATES
   const [history, setHistory] = useState<string[]>([]);
@@ -287,12 +377,37 @@ export default function VSCodeScreen() {
   const [terminalInput, setTerminalInput] = useState('');
   const scrollViewRef = useRef<ScrollView>(null);
 
+  // 👇 Tumhara Wala Original Keyboard Logic
+  useEffect(() => {
+    Animated.parallel([
+      Animated.timing(fadeAnim, { toValue: 1, duration: 500, useNativeDriver: true }),
+      Animated.timing(slideAnim, { toValue: 0, duration: 500, useNativeDriver: true })
+    ]).start();
+
+    const showEvent = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
+    const hideEvent = Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide';
+
+    const showSubscription = Keyboard.addListener(showEvent, (e) => {
+      const kbHeight = e.endCoordinates.height - insets.bottom;
+      setKeyboardHeight(kbHeight > 0 ? kbHeight : 0);
+      setTimeout(() => scrollViewRef.current?.scrollToEnd({ animated: true }), 100);
+    });
+
+    const hideSubscription = Keyboard.addListener(hideEvent, () => {
+      setKeyboardHeight(0);
+    });
+
+    return () => {
+      showSubscription.remove();
+      hideSubscription.remove();
+    };
+  }, []);
+
   const showAlert = (title: string, message: string, type: 'success' | 'error' | 'warning' | 'info' = 'info', buttons?: AlertButton[]) => {
     setCustomAlert({ visible: true, title, message, type, buttons });
   };
   const hideAlert = () => setCustomAlert(prev => ({ ...prev, visible: false }));
 
-  // 👉 Custom function to copy snippets
   const copyToClipboard = async (text: string, successMessage: string) => {
     try {
       await Clipboard.setStringAsync(text);
@@ -336,9 +451,13 @@ export default function VSCodeScreen() {
             if(isAuthenticated) socket.emit("request-file-tree", { userId: user._id, path: '' });
           });
 
+          // Disconnect Handle & State Reset
           socket.on("agent-disconnected", () => {
             setIsOnline(false); setIsAuthenticated(false); setSecretKey(''); setEnteredPin('');
-            setFileTree([]); setSelectedFile(null); setFileContent(''); setHistory([]); setHistoryIndex(-1);
+            setFileTree([]); 
+            setSelectedFile(null); // Screen return ke liye
+            setFileContent(''); setHistory([]); setHistoryIndex(-1);
+            setActiveTab('files'); // Tab reset ke liye
             setIsSafeMode(true); setTerminals([{ id: 'term-1', name: 'bash-1', output: '🔒 AES-256 Encrypted Session\n' }]);
             showAlert("Connection Lost", "The PC Agent terminal was closed or disconnected. You are now offline.", "error");
           });
@@ -371,44 +490,46 @@ export default function VSCodeScreen() {
           });
 
           socket.on("receive-file-tree", (tree: any[]) => { setFileTree(tree); setLoadingFiles(false); });
+          
           socket.on("receive-file-content", ({ content, filePath }: any) => {
             const fileName = typeof filePath === 'string' ? (filePath.split('/').pop() || filePath) : 'Unknown';
             setFileContent(content); setSelectedFile({ name: fileName, path: filePath }); setLoadingFiles(false);
             setHistory([content]); setHistoryIndex(0);
           });
-          
+
           socket.on("file-save-success", () => { 
             setIsSaving(false); showAlert("Success", "File has been securely saved to your PC! 💾", "success"); 
           });
-          
+
           socket.on("file-deleted-remotely", (deletedFilePath: string) => {
              showAlert("File Missing", "The open file was deleted or renamed on your PC remotely.", "warning");
              closeEditor();
+          });
+
+          // 👇 NAYA: Terminal output perfectly synced without unmounting
+          socket.on("receive-terminal-output", (data: any) => {
+            const termId = data.terminalId || 'term-1';
+            const rawHex = data.output || data;
+            const currentSecret = secretKeyRef.current;
+            
+            if (!currentSecret) return;
+
+            const decryptedOutput = decrypt(rawHex, currentSecret); 
+            if (!decryptedOutput) return;
+
+            setTerminals(prev => {
+                const termExists = prev.find(t => t.id === termId);
+                if (termExists) return prev.map(t => t.id === termId ? { ...t, output: t.output + decryptedOutput } : t);
+                return [...prev, { id: termId, name: `bash-${prev.length + 1}`, output: decryptedOutput }];
+            });
           });
       }
     } catch (error) { console.log(error); }
   };
 
-  useEffect(() => {
-    if(!socket || !secretKey) return;
-    const handleOutput = (data: any) => {
-        const termId = data.terminalId || 'term-1';
-        const rawHex = data.output || data;
-        const decryptedOutput = decrypt(rawHex, secretKey); 
-        if (!decryptedOutput) return;
-
-        setTerminals(prev => {
-            const termExists = prev.find(t => t.id === termId);
-            if (termExists) return prev.map(t => t.id === termId ? { ...t, output: t.output + decryptedOutput } : t);
-            return [...prev, { id: termId, name: `bash-${prev.length + 1}`, output: decryptedOutput }];
-        });
-    };
-    socket.on("receive-terminal-output", handleOutput);
-    return () => { socket.off("receive-terminal-output", handleOutput); };
-  }, [secretKey]);
-
   const verifyPin = () => {
       if(enteredPin.length !== 6) return showAlert("Invalid Input", "PIN must be exactly 6 digits.", "warning");
+      
       setVerifying(true); setSecretKey(enteredPin); 
       socket.emit("verify-pin", { userId: currentUser._id, pin: enteredPin });
 
@@ -433,43 +554,97 @@ export default function VSCodeScreen() {
     socket.emit("verify-safe-mode", { userId: currentUser._id, pin: safeModePin });
   };
 
-  const handleRefresh = () => { if (currentUser && socket) { setIsOnline(false); socket.emit("check-agent-status", currentUser._id); } };
+  const handleRefresh = () => { 
+    if (currentUser && socket) { 
+      setIsOnline(false);
+      socket.emit("check-agent-status", currentUser._id); 
+    } 
+  };
   
+  // ⚡ WORKING DISCONNECT AGENT BUTTON LOGIC
   const handleDisconnect = () => {
     showAlert("Disconnect Session?", "Are you sure you want to close the connection to your PC agent?", "warning", [
       { text: "Cancel", isCancel: true },
       { text: "Disconnect", isDestructive: true, onPress: () => {
           socket.emit("disconnect-agent-request", currentUser._id);
-          setIsOnline(false); setIsAuthenticated(false); setSecretKey(''); setFileTree([]); setEnteredPin(''); setIsSafeMode(true);
+          setIsOnline(false); 
+          setIsAuthenticated(false); 
+          setSecretKey(''); 
+          setFileTree([]); 
+          setEnteredPin(''); 
+          setIsSafeMode(true);
+          setSelectedFile(null); 
+          setFileContent(''); 
+          setHistory([]); 
+          setHistoryIndex(-1);
+          setActiveTab('files'); 
       }}
     ]);
   };
 
   const openFolder = (path: string) => { setLoadingFiles(true); setCurrentPath(path); socket.emit("request-file-tree", { userId: currentUser._id, path }); };
+  
   const openFile = (path: string) => { setLoadingFiles(true); socket.emit("request-file-content", { userId: currentUser._id, filePath: path }); };
   
   const closeEditor = () => { setSelectedFile(null); setFileContent(''); setHistory([]); setHistoryIndex(-1); };
-
+  
   const saveFile = () => {
     if (!selectedFile) return;
     if (isSafeMode) return showAlert("Safe Mode Active", "Cannot save files in Safe Mode. Disable it first using the Safe Mode PIN.", "warning");
+    
     setIsSaving(true);
     socket.emit("save-file-content", { userId: currentUser._id, filePath: selectedFile.path, content: fileContent });
+  };
+
+  // 👇 NAYA: Smart Execute Command Support added
+  const handleRunCode = () => {
+    if (!selectedFile) return;
+    const fileName = selectedFile.name;
+    const fileExt = fileName.split('.').pop()?.toLowerCase();
+    
+    let command = '';
+    if (fileExt === 'py') {
+      command = `python "${selectedFile.path}"`; // Python
+    } else if (fileExt === 'js') {
+      command = `node "${selectedFile.path}"`; // JS / Node
+    } else if (fileExt === 'ts') {
+      command = `npx tsx "${selectedFile.path}"`; // TypeScript
+    } else if (fileExt === 'java') {
+      const className = fileName.replace('.java', '');
+      command = `javac "${selectedFile.path}" && java ${className}`; // Java
+    } else if (fileExt === 'c' || fileExt === 'cpp') {
+      const compiler = fileExt === 'c' ? 'gcc' : 'g++';
+      command = `${compiler} "${selectedFile.path}" -o temp_run && temp_run`; // C/C++
+    } else {
+      command = `node "${selectedFile.path}"`; // Fallback to node
+    }
+
+    const encryptedCommand = encrypt(command, secretKey);
+    socket.emit("send-terminal-command", { 
+        userId: currentUser._id, 
+        command: encryptedCommand, 
+        terminalId: activeTermId, 
+        safeMode: isSafeMode 
+    });
+    
+    setActiveTab('terminal');
   };
 
   const handleContentChange = (text: string) => {
     setFileContent(text);
     if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
+    
     typingTimeoutRef.current = setTimeout(() => {
         const newHistory = history.slice(0, historyIndex + 1);
         newHistory.push(text); setHistory(newHistory); setHistoryIndex(newHistory.length - 1);
-    }, 500); 
+    }, 500);
   };
 
   const handleUndo = () => { if (historyIndex > 0) { const newIdx = historyIndex - 1; setHistoryIndex(newIdx); setFileContent(history[newIdx]); } };
   const handleRedo = () => { if (historyIndex < history.length - 1) { const newIdx = historyIndex + 1; setHistoryIndex(newIdx); setFileContent(history[newIdx]); } };
+  
   const goBackFolder = () => { const newPath = currentPath.split('/').slice(0, -1).join('/'); openFolder(newPath); };
-
+  
   const runCommand = () => {
     if(!terminalInput.trim()) return;
     const encryptedCommand = encrypt(terminalInput, secretKey);
@@ -478,31 +653,32 @@ export default function VSCodeScreen() {
   };
 
   const sendCtrlC = () => { socket.emit("send-ctrl-c", { userId: currentUser._id, terminalId: activeTermId }); };
-  
+
   const addNewTerminal = () => {
     const uniqueId = `term-${Date.now()}`;
     const maxBashNum = terminals.reduce((max, t) => {
         const parts = t.name.split('-');
-        const numStr: string = parts.length > 1 ? String(parts[1] || "0") : "0";
+        const numStr: string = parts.length > 1 ? String(parts || "0") : "0";
         const num = parseInt(numStr, 10);
         return (!isNaN(num) && num > max) ? num : max;
     }, 0);
+
     const newName = `bash-${maxBashNum + 1}`;
     setTerminals([...terminals, { id: uniqueId, name: newName, output: '🔒 AES-256 Encrypted Session\n' }]);
     setActiveTermId(uniqueId);
   };
 
+
   const closeTerminal = (idToClose: string) => {
     if (terminals.length <= 1) { showAlert("Action Blocked", "You must have at least one terminal open.", "info"); return; }
     const filtered = terminals.filter(t => t.id !== idToClose);
     setTerminals(filtered);
-    if (activeTermId === idToClose && filtered.length > 0) { setActiveTermId(filtered.id); }
+    if (activeTermId === idToClose && filtered.length > 0) { setActiveTermId(filtered[0].id); }
   };
 
   const activeTerminalData = terminals.find(t => t.id === activeTermId);
   const codeLines = fileContent.split('\n');
 
-  // 👉 Custom UI Component for Copyable Snippets
   const renderSnippet = (title: string, displayCode: string, actualCode: string, infoText: string, isScrollable = false) => (
     <View style={styles.snippetContainer}>
       <View style={styles.snippetHeader}>
@@ -521,7 +697,7 @@ export default function VSCodeScreen() {
         )}
         <TouchableOpacity 
           style={styles.copyBtn} 
-          onPress={() => copyToClipboard(actualCode, `${title.split(' ')[1]} copied successfully!`)}
+          onPress={() => copyToClipboard(actualCode, `${title.split(' ')} copied successfully!`)}
         >
           <Ionicons name="copy" size={20} color="#fff" />
         </TouchableOpacity>
@@ -530,31 +706,40 @@ export default function VSCodeScreen() {
   );
 
   return (
-    <KeyboardAvoidingView style={styles.container} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
-      
-      {/* 🟢 TOP HEADER AREA 🟢 */}
-      {isOnline && !selectedFile && isAuthenticated && (
-        <View style={styles.header}>
-          <View style={{flexDirection: 'row', alignItems: 'center'}}>
-            <Ionicons name="shield-checkmark" size={18} color="#10b981" style={{marginRight: 6}} />
-            <Text style={styles.headerTitle}>Secured (AES-256)</Text>
+    <View style={styles.container}>
+      <StatusBar style="light" />
+
+{/*  TOP HEADER AREA  */}
+      {(isOnline || isAuthenticated || !isOnline) && !selectedFile && (
+        <View style={[styles.appHeader, { paddingTop: Math.max(insets.top, 20) + 10 }]}>
+          <View style={{flexDirection: 'row', alignItems: 'center', flexShrink: 1}}>
+            <Ionicons name={isOnline && isAuthenticated ? "shield-checkmark" : "cloud-done"} size={20} color={isOnline && isAuthenticated ? "#10b981" : "#38bdf8"} style={{marginRight: 6}} />
+            <Text style={[styles.appHeaderTitle, { fontSize: 18 }]} numberOfLines={1}>
+              {isOnline && isAuthenticated ? "Secured" : "Cloud Workspace"}
+            </Text>
           </View>
-          <View style={{flexDirection: 'row', alignItems: 'center'}}>
-            <Text style={{color: isSafeMode ? '#10b981' : '#ef4444', fontSize: 12, fontWeight: 'bold', marginRight: 5}}>Safe Mode</Text>
-            <Switch value={isSafeMode} onValueChange={handleSafeModeToggle} trackColor={{ false: '#334155', true: '#064e3b' }} thumbColor={isSafeMode ? '#10b981' : '#ef4444'} />
-          </View>
-          <TouchableOpacity onPress={handleDisconnect} style={styles.disconnectBtn}><Ionicons name="power" size={20} color="#ef4444" /></TouchableOpacity>
+          {isOnline && isAuthenticated && (
+            <View style={{flexDirection: 'row', alignItems: 'center', gap: 10}}>
+              <View style={{flexDirection: 'row', alignItems: 'center'}}>
+                <Text style={{color: isSafeMode ? '#10b981' : '#ef4444', fontSize: 11, fontWeight: 'bold', marginRight: 2}}>Safe Mode</Text>
+                <Switch value={isSafeMode} onValueChange={handleSafeModeToggle} trackColor={{ false: '#334155', true: '#064e3b' }} thumbColor={isSafeMode ? '#10b981' : '#ef4444'} style={{ transform: [{ scaleX: 0.75 }, { scaleY: 0.75 }] }}/>
+              </View>
+              
+              {/* ⚡ DISCONNECT AGENT BUTTON */}
+              <TouchableOpacity onPress={handleDisconnect} style={styles.disconnectBtn}>
+                <Ionicons name="power" size={18} color="#ef4444" />
+              </TouchableOpacity>
+            </View>
+          )}
         </View>
       )}
-
-      {/* 🔴 1. OFFLINE & ONBOARDING UI */}
+      {/*  OFFLINE & ONBOARDING UI */}
       {!isOnline && (
         <ScrollView contentContainerStyle={styles.offlineScrollContainer} showsVerticalScrollIndicator={false}>
-          <View style={styles.centerContainer}>
-            
+          <Animated.View style={[styles.centerContainer, { opacity: fadeAnim, transform: [{ translateY: slideAnim }] }]}>
             <View style={styles.offlineHeaderRow}>
                <View style={styles.iconCircleBg}>
-                 <Ionicons name="laptop-outline" size={40} color="#38bdf8" />
+                  <Ionicons name="laptop-outline" size={40} color="#38bdf8" />
                </View>
                <View style={{ marginLeft: 15 }}>
                  <Text style={styles.title}>Offline Setup</Text>
@@ -562,32 +747,28 @@ export default function VSCodeScreen() {
                </View>
             </View>
 
-            {/* Snippet 1: Install Dependencies */}
             {renderSnippet(
               "1. Install Dependencies", 
               "npm i socket.io-client crypto-js", 
               "npm i socket.io-client crypto-js", 
-              "Run this command in your PC terminal to install the necessary security and communication packages for the agent."
+              "Run this command in your PC terminal to install the necessary security and communication packages for the agent.\nNote: Ensure you have Node.js installed on your PC first."
             )}
 
-            {/* Snippet 2: DevSpace Agent Code */}
             {renderSnippet(
               "2. Agent Code (devspace_agent.js)", 
               AGENT_CODE_TEMPLATE, 
               AGENT_CODE_TEMPLATE, 
-              "Create a file named 'devspace_agent.js' on your PC and paste this entire code inside it.", 
+              "Create an empty folder, open it in VS Code, and create a file named 'devspace_agent.js'. Paste this entire code inside it.", 
               true
             )}
 
-            {/* Snippet 3: Hidden User ID */}
             {renderSnippet(
               "3. Your Unique ID", 
               "************************", 
               currentUser?._id || "ID_LOADING_ERROR", 
-              "This is your private database ID. Replace 'fill ur user id here' inside your devspace_agent.js file with this copied ID."
+              "This is your private database ID. Open devspace_agent.js, find the line: const USER_ID = 'fill ur user id here', and paste your ID there."
             )}
 
-            {/* Action Buttons */}
             <View style={styles.offlineBtnRow}>
               <TouchableOpacity style={styles.helpBtn} onPress={() => setHelpModalVisible(true)}>
                 <Ionicons name="help-buoy" size={20} color="#fff" style={{marginRight: 8}}/>
@@ -599,21 +780,21 @@ export default function VSCodeScreen() {
                 <Text style={styles.checkConnText}>Check Connection</Text>
               </TouchableOpacity>
             </View>
-
-          </View>
+          </Animated.View>
         </ScrollView>
       )}
 
-      {/* 🟡 2. AUTHENTICATION UI */}
+      {/*  AUTHENTICATION UI */}
       {isOnline && !isAuthenticated && (
-        <View style={styles.centerContainer}>
-          <View style={[styles.iconCircleBg, { backgroundColor: 'rgba(251, 191, 36, 0.1)' }]}>
+        <Animated.View style={[styles.centerAuthContainer, { opacity: fadeAnim, transform: [{ translateY: slideAnim }] }]}>
+          <View style={[styles.iconCircleBg, { backgroundColor: 'rgba(251, 191, 36, 0.1)', marginBottom: 20 }]}>
             <Ionicons name="lock-closed" size={60} color="#fbbf24" />
           </View>
           <Text style={styles.title}>Secure Session</Text>
           <Text style={styles.sub}>Enter the 6-digit PIN currently shown on your PC terminal.</Text>
           <TextInput 
-              style={styles.pinInput} placeholder="******" placeholderTextColor="#64748b"
+              style={styles.pinInput} 
+              placeholder="******" placeholderTextColor="#64748b"
               keyboardType="number-pad" maxLength={6} 
               value={enteredPin} onChangeText={setEnteredPin}
               editable={!verifying} 
@@ -621,55 +802,86 @@ export default function VSCodeScreen() {
           <TouchableOpacity style={[styles.btnPrimary, verifying && { opacity: 0.7 }]} onPress={verifyPin} disabled={verifying}>
               {verifying ? <ActivityIndicator color="#fff" /> : <Text style={styles.btnText}>Authenticate</Text>}
           </TouchableOpacity>
-        </View>
+        </Animated.View>
       )}
 
-      {/* 🔵 3. EDITOR UI */}
+      {/*  EDITOR UI (PREMIUM REDESIGN) */}
       {selectedFile && (
-        <View style={styles.editorContainer}>
-          <View style={styles.editorHeader}>
-            <TouchableOpacity onPress={closeEditor} style={styles.iconBtn}><Ionicons name="arrow-back" size={24} color="#94a3b8" /></TouchableOpacity>
-            <Text style={styles.fileNameTitle} numberOfLines={1}>{selectedFile.name}</Text>
-            
-            <View style={styles.editorActionRow}>
-               <TouchableOpacity onPress={() => setIsWordWrap(!isWordWrap)} style={styles.iconBtn}>
-                   <Ionicons name={isWordWrap ? "document-text" : "code-slash"} size={22} color={isWordWrap ? "#10b981" : "#94a3b8"} />
-               </TouchableOpacity>
-               <TouchableOpacity onPress={handleUndo} disabled={historyIndex <= 0} style={styles.iconBtn}>
-                   <Ionicons name="arrow-undo" size={22} color={historyIndex > 0 ? "#38bdf8" : "#475569"} />
-               </TouchableOpacity>
-               <TouchableOpacity onPress={handleRedo} disabled={historyIndex >= history.length - 1} style={[styles.iconBtn, {marginRight: 15}]}>
-                   <Ionicons name="arrow-redo" size={22} color={historyIndex < history.length - 1 ? "#38bdf8" : "#475569"} />
-               </TouchableOpacity>
-               <TouchableOpacity onPress={saveFile} disabled={isSaving || isSafeMode} style={[styles.saveBtn, isSafeMode && {backgroundColor: '#475569'}]}>
-                 {isSaving ? <ActivityIndicator size="small" color="#fff"/> : <Ionicons name="save" size={20} color={isSafeMode ? "#94a3b8" : "#fff"} />}
-               </TouchableOpacity>
+        <Animated.View style={[styles.premiumEditorContainer, { paddingTop: Math.max(insets.top, 20), opacity: fadeAnim }]}>
+          <View style={styles.premiumToolbar}>
+            <View style={styles.fileTabs}>
+              <View style={styles.activeTab}>
+                <Ionicons name="document-text" size={14} color="#38bdf8" style={styles.fileIcon} />
+                <Text style={styles.activeTabText} numberOfLines={1}>{selectedFile.name}</Text>
+                <TouchableOpacity onPress={closeEditor} style={{marginLeft: 10}}><Ionicons name="close" size={16} color="#94a3b8" /></TouchableOpacity>
+              </View>
+            </View>
+
+            <View style={styles.actionButtons}>
+              <TouchableOpacity onPress={() => setIsWordWrap(!isWordWrap)} style={styles.actionIconBtn}>
+                <Ionicons name={isWordWrap ? "document-text" : "code-slash"} size={18} color={isWordWrap ? "#10b981" : "#94a3b8"} />
+              </TouchableOpacity>
+              <TouchableOpacity style={styles.actionIconBtn} onPress={saveFile} disabled={isSaving || isSafeMode}>
+                {isSaving ? <ActivityIndicator size="small" color="#38bdf8" /> : <Ionicons name="save-outline" size={18} color={isSafeMode ? "#475569" : "#cbd5e1"} />}
+              </TouchableOpacity>
+              <TouchableOpacity style={styles.runBtn} onPress={handleRunCode}>
+                  <Ionicons name="play" size={14} color="#fff" />
+                  <Text style={styles.runBtnText}>Run</Text>
+              </TouchableOpacity>
             </View>
           </View>
 
-          <ScrollView style={{flex: 1}} contentContainerStyle={{flexGrow: 1}}>
-            <ScrollView horizontal={!isWordWrap} style={{flex: 1}} contentContainerStyle={{ flexGrow: 1 }}>
-              <View style={[styles.codeLayoutRow, { minWidth: isWordWrap ? '100%' : 2000 }]}>
-                <View style={styles.lineNumberColumn}>
-                  {codeLines.map((_, index) => <Text key={index} style={styles.lineNumberText}>{index + 1}</Text>)}
-                </View>
-                <TextInput 
-                  style={styles.codeInputField} value={fileContent} onChangeText={handleContentChange} 
-                  multiline autoCapitalize="none" autoCorrect={false} textAlignVertical="top" 
-                  editable={!isSafeMode} selectionColor="#38bdf8" spellCheck={false}
-                />
+          {/* NAYA: Horizontal & Vertical Sync Editor View */}
+          <ScrollView 
+            style={{ flex: 1, backgroundColor: '#020617' }} 
+            showsVerticalScrollIndicator={true}
+          >
+            <View style={styles.editorMainArea}>
+              <View style={styles.lineNumbers}>
+                {codeLines.map((_, i) => <Text key={i} style={styles.lineNumberText}>{i + 1}</Text>)}
               </View>
-            </ScrollView>
+              
+              <ScrollView 
+                style={styles.codeInputWrapper} 
+                bounces={false} 
+                horizontal={!isWordWrap} 
+                showsHorizontalScrollIndicator={true}
+              >
+                <TextInput
+                  style={[
+                    styles.codeInput, 
+                    { width: isWordWrap ? '100%' : 2500 }
+                  ]}
+                  multiline
+                  scrollEnabled={false} // Outer scroll handles vertical
+                  value={fileContent}
+                  onChangeText={handleContentChange}
+                  placeholder="// Start coding here..."
+                  placeholderTextColor="#475569"
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  spellCheck={false}
+                  editable={!isSafeMode}
+                  textAlignVertical="top"
+                />
+              </ScrollView>
+            </View>
           </ScrollView>
-        </View>
+        </Animated.View>
       )}
 
-      {/* 🟢 4. MAIN WORKSPACE UI */}
+      {/* MAIN WORKSPACE UI */}
       {isOnline && isAuthenticated && !selectedFile && (
-        <>
-          <View style={styles.tabContainer}>
-            <TouchableOpacity style={[styles.tabBtn, activeTab === 'files' && styles.activeTab]} onPress={() => setActiveTab('files')}><Text style={[styles.tabText, activeTab === 'files' && styles.activeTabText]}>Explorer</Text></TouchableOpacity>
-            <TouchableOpacity style={[styles.tabBtn, activeTab === 'terminal' && styles.activeTab]} onPress={() => setActiveTab('terminal')}><Text style={[styles.tabText, activeTab === 'terminal' && styles.activeTabText]}>Terminal</Text></TouchableOpacity>
+        <Animated.View style={[{flex: 1, backgroundColor: '#020617'}, { opacity: fadeAnim }]}>
+          <View style={styles.workspaceTabContainer}>
+            <TouchableOpacity style={[styles.workspaceTabBtn, activeTab === 'files' && styles.workspaceActiveTab]} onPress={() => setActiveTab('files')}>
+              <Ionicons name="folder-open" size={16} color={activeTab === 'files' ? '#fff' : '#64748b'} style={{marginRight: 6}} />
+              <Text style={[styles.workspaceTabText, activeTab === 'files' && {color: '#fff'}]}>Explorer</Text>
+            </TouchableOpacity>
+            <TouchableOpacity style={[styles.workspaceTabBtn, activeTab === 'terminal' && styles.workspaceActiveTab]} onPress={() => setActiveTab('terminal')}>
+              <Ionicons name="terminal" size={16} color={activeTab === 'terminal' ? '#fff' : '#64748b'} style={{marginRight: 6}} />
+              <Text style={[styles.workspaceTabText, activeTab === 'terminal' && {color: '#fff'}]}>Terminal</Text>
+            </TouchableOpacity>
           </View>
 
           {activeTab === 'files' && (
@@ -691,7 +903,7 @@ export default function VSCodeScreen() {
           )}
 
           {activeTab === 'terminal' && (
-            <View style={styles.terminalContainer}>
+            <View style={styles.terminalContainerFull}>
               <View style={styles.termTabsRow}>
                 <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{flex: 1}}>
                   {terminals.map(term => (
@@ -716,43 +928,41 @@ export default function VSCodeScreen() {
               </View>
             </View>
           )}
-        </>
+        </Animated.View>
       )}
 
-      {/* 📖 HELP SETUP MODAL */}
+      {/* HELP SETUP MODAL */}
       <Modal visible={helpModalVisible} transparent={true} animationType="slide">
         <View style={styles.customAlertOverlay}>
           <View style={[styles.customAlertBox, { maxWidth: '90%', padding: 20 }]}>
             <View style={[styles.alertIconBg, { backgroundColor: 'rgba(56, 189, 248, 0.1)', padding: 10, marginBottom: 10 }]}>
               <Ionicons name="book" size={35} color="#38bdf8" />
             </View>
-            <Text style={styles.customAlertTitle}>Setup Guide</Text>
+            <Text style={styles.customAlertTitle}>Complete Setup Guide</Text>
             
             <ScrollView style={{ maxHeight: 400, width: '100%', marginBottom: 20 }} showsVerticalScrollIndicator={false}>
+              <Text style={styles.helpStepTitle}>Step 0: Install Node.js</Text>
+              <Text style={styles.helpStepText}>If you don't have Node.js installed on your PC, download and install it from <Text style={styles.highlightText}>nodejs.org</Text> first.</Text>
               <Text style={styles.helpStepTitle}>Step 1: Prepare Folder</Text>
-              <Text style={styles.helpStepText}>Open the terminal on your PC, navigate to your desired workspace folder, and run <Text style={styles.highlightText}>npm init -y</Text>.</Text>
-              
+              <Text style={styles.helpStepText}>Create a new empty folder on your PC, open it in VS Code, open the VS Code Terminal, and run <Text style={styles.highlightText}>npm init -y</Text>.</Text>
               <Text style={styles.helpStepTitle}>Step 2: Install Packages</Text>
               <Text style={styles.helpStepText}>Copy snippet #1 and run it in your terminal to install <Text style={styles.highlightText}>socket.io-client</Text> & <Text style={styles.highlightText}>crypto-js</Text>.</Text>
-              
               <Text style={styles.helpStepTitle}>Step 3: Save Agent Code</Text>
-              <Text style={styles.helpStepText}>Create a new file named <Text style={styles.highlightText}>devspace_agent.js</Text> and paste snippet #2 inside it.</Text>
-              
+              <Text style={styles.helpStepText}>Create a new file named <Text style={styles.highlightText}>devspace_agent.js</Text> inside that folder and paste snippet #2 entirely into it.</Text>
               <Text style={styles.helpStepTitle}>Step 4: Attach Your ID</Text>
-              <Text style={styles.helpStepText}>Copy snippet #3 (Your Hidden ID) and replace <Text style={styles.highlightText}>"fill ur user id here"</Text> inside your devspace_agent.js file.</Text>
-
+              <Text style={styles.helpStepText}>Copy snippet #3 (Your Hidden ID) and replace <Text style={styles.highlightText}>"fill ur user id here"</Text> inside your devspace_agent.js file with it.</Text>
               <Text style={styles.helpStepTitle}>Step 5: Run & Connect</Text>
-              <Text style={styles.helpStepText}>Run <Text style={styles.highlightText}>node devspace_agent.js</Text>. Enter the 6-digit PIN shown on your PC into this app!</Text>
+              <Text style={styles.helpStepText}>Finally, type <Text style={styles.highlightText}>node devspace_agent.js</Text> in the terminal and hit Enter. You'll see a 6-digit PIN to enter in this app!</Text>
             </ScrollView>
 
             <TouchableOpacity style={[styles.customAlertBtn, styles.alertBtnPrimary, { width: '100%' }]} onPress={() => setHelpModalVisible(false)}>
-              <Text style={styles.customAlertBtnText}>Got it!</Text>
+              <Text style={styles.customAlertBtnText}>I understand</Text>
             </TouchableOpacity>
           </View>
         </View>
       </Modal>
 
-      {/* 🛡️ SAFE MODE PIN MODAL */}
+      {/* SAFE MODE PIN MODAL */}
       <Modal visible={safeModeModalVisible} transparent={true} animationType="fade">
         <View style={styles.customAlertOverlay}>
           <View style={styles.customAlertBox}>
@@ -768,7 +978,7 @@ export default function VSCodeScreen() {
         </View>
       </Modal>
 
-      {/* 🌟 GENERIC CUSTOM ALERT MODAL */}
+      {/* GENERIC CUSTOM ALERT MODAL */}
       <Modal visible={customAlert.visible} transparent={true} animationType="fade">
         <View style={styles.customAlertOverlay}>
           <View style={styles.customAlertBox}>
@@ -790,17 +1000,21 @@ export default function VSCodeScreen() {
         </View>
       </Modal>
 
-    </KeyboardAvoidingView>
+  <View style={{ height: keyboardHeight, backgroundColor: '#0f172a' }} />
+
+    </View>
   );
 }
 
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: '#0f172a' },
-  centerContainer: { flex: 1, backgroundColor: '#0f172a', alignItems: 'center', padding: 25 },
-  header: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', padding: 15, paddingTop: 50, backgroundColor: '#1e293b', borderBottomWidth: 1, borderColor: '#334155' },
-  headerTitle: { color: '#10b981', fontSize: 16, fontWeight: 'bold' },
-  disconnectBtn: { padding: 6, backgroundColor: '#0f172a', borderRadius: 8, borderWidth: 1, borderColor: '#ef4444' },
+  container: { flex: 1, backgroundColor: '#020617' },
+  appHeader: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingHorizontal: 20, paddingBottom: 15, backgroundColor: '#0f172a', borderBottomWidth: 1, borderColor: '#1e293b' },
+  appHeaderTitle: { color: '#f8fafc', fontSize: 20, fontWeight: '900', letterSpacing: 0.5 },
+  disconnectBtn: { padding: 6, backgroundColor: '#1e293b', borderRadius: 8, borderWidth: 1, borderColor: '#334155' },
 
+  centerContainer: { flex: 1, backgroundColor: '#020617', padding: 25 },
+  centerAuthContainer: { flex: 1, backgroundColor: '#020617', alignItems: 'center', justifyContent: 'center', padding: 25 },
+  
   iconCircleBg: { padding: 15, backgroundColor: 'rgba(56, 189, 248, 0.1)', borderRadius: 100 },
   title: { color: '#f8fafc', fontSize: 24, fontWeight: 'bold' },
   sub: { color: '#94a3b8', fontSize: 15, textAlign: 'center', marginBottom: 20, lineHeight: 22 },
@@ -808,50 +1022,53 @@ const styles = StyleSheet.create({
   
   btnPrimary: { backgroundColor: '#38bdf8', paddingHorizontal: 25, paddingVertical: 14, borderRadius: 12, width: '100%', alignItems: 'center', shadowColor: '#38bdf8', shadowOffset: {width: 0, height: 4}, shadowOpacity: 0.3, shadowRadius: 10, elevation: 5 },
   btnText: { color: '#0f172a', fontWeight: 'bold', fontSize: 16 },
-  pinInput: { backgroundColor: '#1e293b', color: '#fff', fontSize: 28, padding: 18, borderRadius: 12, borderWidth: 1, borderColor: '#334155', width: '100%', textAlign: 'center', marginBottom: 25, letterSpacing: 12, fontWeight: 'bold' },
+  pinInput: { backgroundColor: '#0f172a', color: '#fff', fontSize: 28, padding: 18, borderRadius: 12, borderWidth: 1, borderColor: '#334155', width: '100%', textAlign: 'center', marginBottom: 25, letterSpacing: 12, fontWeight: 'bold' },
 
-  tabContainer: { flexDirection: 'row', backgroundColor: '#1e293b', padding: 10, gap: 10 },
-  tabBtn: { flex: 1, paddingVertical: 12, alignItems: 'center', borderRadius: 8, backgroundColor: '#0f172a' },
-  activeTab: { backgroundColor: '#38bdf8' },
-  tabText: { color: '#94a3b8', fontWeight: 'bold' },
-  activeTabText: { color: '#0f172a' },
+  workspaceTabContainer: { flexDirection: 'row', backgroundColor: '#0f172a', padding: 10, gap: 10, borderBottomWidth: 1, borderColor: '#1e293b' },
+  workspaceTabBtn: { flex: 1, flexDirection: 'row', paddingVertical: 10, alignItems: 'center', justifyContent: 'center', borderRadius: 8, backgroundColor: '#1e293b' },
+  workspaceActiveTab: { backgroundColor: '#2563eb' },
+  workspaceTabText: { color: '#94a3b8', fontWeight: 'bold', fontSize: 13 },
 
-  pathBar: { flexDirection: 'row', alignItems: 'center', backgroundColor: '#1e293b', paddingHorizontal: 15, paddingVertical: 12, borderBottomWidth: 1, borderColor: '#334155' },
+  pathBar: { flexDirection: 'row', alignItems: 'center', backgroundColor: '#0f172a', paddingHorizontal: 15, paddingVertical: 12, borderBottomWidth: 1, borderColor: '#1e293b' },
   upBtn: { marginRight: 15, paddingRight: 15, borderRightWidth: 1, borderColor: '#334155' },
   pathText: { color: '#cbd5e1', fontSize: 13, flex: 1, fontFamily: Platform.OS === 'ios' ? 'Courier' : 'monospace' },
-  fileItem: { flexDirection: 'row', alignItems: 'center', backgroundColor: '#1e293b', padding: 16, borderRadius: 12, marginBottom: 10, borderWidth: 1, borderColor: '#334155' },
-  fileName: { color: '#f8fafc', fontSize: 15, marginLeft: 15, flex: 1 },
+  fileItem: { flexDirection: 'row', alignItems: 'center', backgroundColor: '#0f172a', padding: 16, borderRadius: 12, marginBottom: 10, borderWidth: 1, borderColor: '#1e293b' },
+  fileName: { color: '#f8fafc', fontSize: 14, marginLeft: 15, flex: 1 },
 
-  terminalContainer: { flex: 1, backgroundColor: '#000' },
-  termTabsRow: { flexDirection: 'row', backgroundColor: '#1e293b', alignItems: 'center', borderBottomWidth: 1, borderColor: '#334155' },
-  termTab: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 15, paddingVertical: 12, borderRightWidth: 1, borderColor: '#334155', backgroundColor: '#0f172a' },
+  terminalContainerFull: { flex: 1, backgroundColor: '#020617' },
+  termTabsRow: { flexDirection: 'row', backgroundColor: '#0f172a', alignItems: 'center', borderBottomWidth: 1, borderColor: '#1e293b' },
+  termTab: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 15, paddingVertical: 12, borderRightWidth: 1, borderColor: '#1e293b', backgroundColor: '#020617' },
   activeTermTab: { backgroundColor: '#38bdf8' },
   termTabText: { color: '#94a3b8', fontSize: 12, fontFamily: Platform.OS === 'ios' ? 'Courier' : 'monospace', fontWeight: 'bold' },
   activeTermTabText: { color: '#0f172a' },
   addTermBtn: { paddingHorizontal: 15, paddingVertical: 12, backgroundColor: '#10b981', justifyContent: 'center' },
 
-  terminalOutputBox: { flex: 1, padding: 12 },
+  terminalOutputBox: { flex: 1, padding: 12, backgroundColor: '#020617' },
   terminalText: { color: '#10b981', fontFamily: Platform.OS === 'ios' ? 'Courier' : 'monospace', fontSize: 13, lineHeight: 22 },
-  terminalInputRow: { flexDirection: 'row', alignItems: 'center', backgroundColor: '#1e293b', padding: 12, borderTopWidth: 1, borderColor: '#334155' },
+  terminalInputRow: { flexDirection: 'row', alignItems: 'center', backgroundColor: '#0f172a', padding: 12, borderTopWidth: 1, borderColor: '#1e293b' },
   promptDollar: { color: '#10b981', fontSize: 16, marginRight: 10, fontWeight: 'bold', fontFamily: Platform.OS === 'ios' ? 'Courier' : 'monospace' },
-  terminalInput: { flex: 1, color: '#fff', fontSize: 15, fontFamily: Platform.OS === 'ios' ? 'Courier' : 'monospace' },
+  terminalInput: { flex: 1, color: '#fff', fontSize: 14, fontFamily: Platform.OS === 'ios' ? 'Courier' : 'monospace' },
   cmdSendBtn: { padding: 10, backgroundColor: '#38bdf8', borderRadius: 8 },
   ctrlCBtn: { backgroundColor: '#ef4444', paddingHorizontal: 10, paddingVertical: 8, borderRadius: 6, marginRight: 10 },
   ctrlCBtnText: { color: '#fff', fontWeight: 'bold', fontSize: 12, fontFamily: Platform.OS === 'ios' ? 'Courier' : 'monospace' },
 
-  editorContainer: { flex: 1, backgroundColor: '#1e1e1e' },
-  editorHeader: { flexDirection: 'row', alignItems: 'center', backgroundColor: '#2d2d2d', paddingTop: 45, paddingBottom: 12, paddingHorizontal: 15, borderBottomWidth: 1, borderColor: '#404040' },
-  fileNameTitle: { color: '#d4d4d4', fontSize: 15, fontWeight: 'bold', fontFamily: Platform.OS === 'ios' ? 'Courier' : 'monospace', flex: 1, marginLeft: 5 },
-  editorActionRow: { flexDirection: 'row', alignItems: 'center' },
-  iconBtn: { padding: 6, marginRight: 5 },
-  saveBtn: { backgroundColor: '#0e639c', paddingHorizontal: 14, paddingVertical: 8, borderRadius: 6, marginLeft: 5 },
-  
-  codeLayoutRow: { flexDirection: 'row', flex: 1, minHeight: '100%' },
-  lineNumberColumn: { width: 45, backgroundColor: '#1e1e1e', borderRightWidth: 1, borderColor: '#333', paddingTop: 15, paddingBottom: 15, alignItems: 'center' },
-  lineNumberText: { color: '#858585', fontSize: 14, fontFamily: Platform.OS === 'ios' ? 'Courier' : 'monospace', lineHeight: 22 },
-  codeInputField: { flex: 1, backgroundColor: '#1e1e1e', color: '#d4d4d4', paddingTop: 15, paddingBottom: 15, paddingHorizontal: 10, fontSize: 14, fontFamily: Platform.OS === 'ios' ? 'Courier' : 'monospace', lineHeight: 22 },
+  premiumEditorContainer: { flex: 1, backgroundColor: '#020617' },
+  premiumToolbar: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', backgroundColor: '#0f172a', borderBottomWidth: 1, borderBottomColor: '#1e293b', paddingRight: 10 },
+  fileTabs: { flexDirection: 'row', flex: 1 },
+  activeTab: { flexDirection: 'row', alignItems: 'center', backgroundColor: '#1e293b', paddingVertical: 12, paddingHorizontal: 15, borderTopWidth: 2, borderTopColor: '#38bdf8', maxWidth: 180 },
+  fileIcon: { marginRight: 6 },
+  activeTabText: { color: '#f8fafc', fontSize: 13, fontWeight: 'bold', flexShrink: 1 },
+  actionButtons: { flexDirection: 'row', alignItems: 'center', gap: 5 },
+  actionIconBtn: { padding: 8 },
+  runBtn: { flexDirection: 'row', alignItems: 'center', backgroundColor: '#10b981', paddingVertical: 6, paddingHorizontal: 12, borderRadius: 6, gap: 5, marginLeft: 5 },
+  runBtnText: { color: '#fff', fontWeight: 'bold', fontSize: 12 },
 
-  // 🌟 CUSTOM ALERT UI
+  editorMainArea: { flexDirection: 'row', backgroundColor: '#020617' },
+  lineNumbers: { width: 40, backgroundColor: '#0f172a', alignItems: 'center', paddingTop: 15, paddingBottom: 50, borderRightWidth: 1, borderRightColor: '#1e293b' },
+  lineNumberText: { color: '#475569', fontSize: 13, fontFamily: Platform.OS === 'ios' ? 'Courier' : 'monospace', lineHeight: 22 },
+  codeInputWrapper: { flex: 1 },
+  codeInput: { color: '#cbd5e1', fontSize: 14, fontFamily: Platform.OS === 'ios' ? 'Courier' : 'monospace', padding: 15, paddingBottom: 50, lineHeight: 22, textAlignVertical: 'top' },
+
   customAlertOverlay: { flex: 1, backgroundColor: 'rgba(0,0,0,0.8)', justifyContent: 'center', alignItems: 'center', padding: 20 },
   customAlertBox: { backgroundColor: '#1e293b', padding: 25, borderRadius: 20, width: '100%', maxWidth: 350, alignItems: 'center', borderWidth: 1, borderColor: '#334155' },
   alertIconBg: { padding: 15, borderRadius: 50, marginBottom: 15 },
@@ -865,23 +1082,21 @@ const styles = StyleSheet.create({
   alertBtnCancel: { backgroundColor: '#334155' },
   customAlertBtnText: { color: '#fff', fontSize: 15, fontWeight: 'bold' },
 
-  // 📖 HELP SETUP UI
   helpStepTitle: { color: '#f8fafc', fontSize: 16, fontWeight: 'bold', marginTop: 15, marginBottom: 5 },
   helpStepText: { color: '#94a3b8', fontSize: 14, lineHeight: 22 },
   highlightText: { color: '#38bdf8', fontWeight: 'bold', backgroundColor: '#0f172a' },
 
-  // 📄 OFFLINE SNIPPET UI
-  offlineScrollContainer: { flexGrow: 1, paddingTop: 50, paddingBottom: 30 },
+  offlineScrollContainer: { flexGrow: 1, paddingTop: 20, paddingBottom: 30 },
   offlineHeaderRow: { flexDirection: 'row', alignItems: 'center', alignSelf: 'flex-start', marginBottom: 30, width: '100%' },
-  snippetContainer: { width: '100%', backgroundColor: '#1e293b', borderRadius: 12, marginBottom: 20, borderWidth: 1, borderColor: '#334155', overflow: 'hidden' },
-  snippetHeader: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingHorizontal: 15, paddingVertical: 12, backgroundColor: '#0f172a', borderBottomWidth: 1, borderColor: '#334155' },
+  snippetContainer: { width: '100%', backgroundColor: '#0f172a', borderRadius: 12, marginBottom: 20, borderWidth: 1, borderColor: '#1e293b', overflow: 'hidden' },
+  snippetHeader: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingHorizontal: 15, paddingVertical: 12, backgroundColor: '#1e293b', borderBottomWidth: 1, borderColor: '#334155' },
   snippetTitle: { color: '#f8fafc', fontSize: 14, fontWeight: 'bold' },
-  snippetCodeRow: { flexDirection: 'row', alignItems: 'flex-start', padding: 15, backgroundColor: '#1e293b' },
+  snippetCodeRow: { flexDirection: 'row', alignItems: 'flex-start', padding: 15, backgroundColor: '#020617' },
   snippetCode: { flex: 1, color: '#10b981', fontFamily: Platform.OS === 'ios' ? 'Courier' : 'monospace', fontSize: 13, lineHeight: 20 },
   copyBtn: { backgroundColor: '#2563eb', padding: 10, borderRadius: 8, marginLeft: 15, alignSelf: 'center' },
-  offlineBtnRow: { flexDirection: 'row', justifyContent: 'space-between', width: '100%', marginTop: 10 },
-  helpBtn: { flex: 1, flexDirection: 'row', backgroundColor: '#475569', paddingVertical: 14, borderRadius: 12, alignItems: 'center', justifyContent: 'center', marginRight: 10 },
-  helpBtnText: { color: '#fff', fontWeight: 'bold', fontSize: 15 },
+  offlineBtnRow: { flexDirection: 'row', justifyContent: 'space-between', width: '100%', marginTop: 10, gap: 10 },
+  helpBtn: { flex: 1, flexDirection: 'row', backgroundColor: '#1e293b', paddingVertical: 14, borderRadius: 12, alignItems: 'center', justifyContent: 'center', borderWidth: 1, borderColor: '#334155' },
+  helpBtnText: { color: '#fff', fontWeight: 'bold', fontSize: 14 },
   checkConnBtn: { flex: 1, flexDirection: 'row', backgroundColor: '#10b981', paddingVertical: 14, borderRadius: 12, alignItems: 'center', justifyContent: 'center' },
-  checkConnText: { color: '#fff', fontWeight: 'bold', fontSize: 15 },
+  checkConnText: { color: '#fff', fontWeight: 'bold', fontSize: 14 },
 });

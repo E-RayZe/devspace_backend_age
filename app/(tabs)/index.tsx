@@ -1,4 +1,4 @@
-import { View, Text, StyleSheet, FlatList, TouchableOpacity, ActivityIndicator, Modal, TextInput, Platform, UIManager, LayoutAnimation, Vibration } from 'react-native';
+import { View, Text, StyleSheet, FlatList, TouchableOpacity, ActivityIndicator, Modal, TextInput, Platform, UIManager, LayoutAnimation, Vibration, RefreshControl } from 'react-native';
 import { useEffect, useState, useCallback } from 'react';
 import { Ionicons } from '@expo/vector-icons';
 import { router, useFocusEffect } from 'expo-router';
@@ -6,6 +6,9 @@ import { API_URL } from '@/constants/api';
 import { getToken } from '@/constants/authStorage';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import io from 'socket.io-client';
+
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { StatusBar } from 'expo-status-bar';
 
 // Enable LayoutAnimation for Android
 if (Platform.OS === 'android' && UIManager.setLayoutAnimationEnabledExperimental) {
@@ -15,27 +18,27 @@ if (Platform.OS === 'android' && UIManager.setLayoutAnimationEnabledExperimental
 type AlertButton = { text: string; onPress?: () => void; isDestructive?: boolean; isCancel?: boolean };
 
 export default function ChatsScreen() {
+  const insets = useSafeAreaInsets();
+
   const [chats, setChats] = useState<any[]>([]);
   const [pinnedChats, setPinnedChats] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
+  
+  const [refreshing, setRefreshing] = useState(false);
   const [currentUser, setCurrentUser] = useState<any>(null);
 
-  // Search & 1-on-1 Modal States
   const [isSearchVisible, setIsSearchVisible] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState<any[]>([]);
   const [searchLoading, setSearchLoading] = useState(false);
 
-  // PROJECT ROOM STATES
   const [isGroupModalVisible, setIsGroupModalVisible] = useState(false);
   const [groupName, setGroupName] = useState('');
   const [selectedUsers, setSelectedUsers] = useState<any[]>([]);
   const [groupCreateLoading, setGroupCreateLoading] = useState(false);
 
-  // 🌟 MINI ACTION MENU STATE (On Long Press)
   const [actionMenu, setActionMenu] = useState({ visible: false, chatId: '', chatName: '', isPinned: false });
 
-  // 🌟 CUSTOM MINI ALERT SYSTEM STATES
   const [customAlert, setCustomAlert] = useState<{
     visible: boolean; title: string; message: string; type: 'success' | 'error' | 'warning' | 'info'; buttons?: AlertButton[];
   }>({ visible: false, title: '', message: '', type: 'info' });
@@ -45,7 +48,14 @@ export default function ChatsScreen() {
   };
   const hideAlert = () => setCustomAlert(prev => ({ ...prev, visible: false }));
 
-  // 👇 NAYA: Background Socket listener for Unread Messages
+  const onRefresh = useCallback(async () => {
+    setRefreshing(true);
+    await fetchCurrentUser();
+    await fetchChats();
+    await loadPinnedChats();
+    setRefreshing(false);
+  }, []);
+
   useEffect(() => {
     const ENDPOINT = API_URL.replace('/api', '');
     const socket = io(ENDPOINT);
@@ -67,11 +77,11 @@ export default function ChatsScreen() {
                             ...updatedChats[chatIndex],
                             latestMessage: newMessageRecieved,
                             updatedAt: new Date().toISOString(),
-                            unreadCount: (updatedChats[chatIndex].unreadCount || 0) + 1 // Increment Unread
+                            unreadCount: (updatedChats[chatIndex].unreadCount || 0) + 1
                         };
                         return updatedChats;
                     } else {
-                        fetchChats(); 
+                        fetchChats();
                         return prevChats;
                     }
                 });
@@ -82,7 +92,6 @@ export default function ChatsScreen() {
     return () => { socket.disconnect(); };
   }, []);
 
-  // 👇 NAYA: Jab wapas aao screen pe toh chats refresh ho taaki count clear ho
   useFocusEffect(
     useCallback(() => {
       fetchCurrentUser();
@@ -101,16 +110,16 @@ export default function ChatsScreen() {
   const togglePinChat = async () => {
     let updatedPins = [];
     if (actionMenu.isPinned) {
-      updatedPins = pinnedChats.filter(id => id !== actionMenu.chatId); // Unpin
+      updatedPins = pinnedChats.filter(id => id !== actionMenu.chatId);
     } else {
-      updatedPins = [...pinnedChats, actionMenu.chatId]; // Pin
+      updatedPins = [...pinnedChats, actionMenu.chatId];
     }
     
     setPinnedChats(updatedPins);
     await AsyncStorage.setItem('devspace_pinned_chats', JSON.stringify(updatedPins));
     
     LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
-    setActionMenu(prev => ({ ...prev, visible: false })); // Close menu
+    setActionMenu(prev => ({ ...prev, visible: false }));
   };
 
   const fetchCurrentUser = async () => {
@@ -185,7 +194,8 @@ export default function ChatsScreen() {
         LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
         setChats([newGroup, ...chats]);
         setIsGroupModalVisible(false);
-        setGroupName(''); setSelectedUsers([]);
+        setGroupName('');
+        setSelectedUsers([]);
         router.push({ pathname: '/chat-room/[id]', params: { id: newGroup._id, name: newGroup.chatName } } as any);
       }
     } catch (error) { console.log('Error creating room:', error); }
@@ -206,8 +216,6 @@ export default function ChatsScreen() {
       if (res.ok) {
         LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
         setChats(prevChats => prevChats.filter(c => c._id !== chatId));
-        
-        // Remove from pins if it was pinned
         if (pinnedChats.includes(chatId)) {
            const updatedPins = pinnedChats.filter(id => id !== chatId);
            setPinnedChats(updatedPins);
@@ -227,7 +235,6 @@ export default function ChatsScreen() {
     return otherUser?.username || "DevSpace User";
   };
 
-  // Sort Chats: Pinned first, then by Latest Message
   const sortedChats = [...chats].sort((a, b) => {
     const aPinned = pinnedChats.includes(a._id);
     const bPinned = pinnedChats.includes(b._id);
@@ -240,7 +247,6 @@ export default function ChatsScreen() {
     const chatName = getChatName(item);
     const isPinned = pinnedChats.includes(item._id);
     let messageText = "Room Created! Say Hi 👋";
-    
     if (item.latestMessage) {
         const senderName = item.latestMessage.sender?.username || "Bot";
         const content = item.latestMessage.content || "";
@@ -265,13 +271,11 @@ export default function ChatsScreen() {
              <Text style={styles.chatName}>{chatName}</Text>
              {isPinned && <Ionicons name="pin" size={14} color="#38bdf8" style={{marginLeft: 6}} />}
           </View>
-          {/* 👇 NAYA: Bold text if unread count > 0 */}
           <Text style={[styles.latestMessage, item.unreadCount > 0 && { color: '#f8fafc', fontWeight: 'bold' }]} numberOfLines={1}>
             {messageText}
           </Text>
         </View>
 
-        {/* 👇 NAYA: Unread Count Badge */}
         {item.unreadCount > 0 && (
             <View style={styles.unreadBadge}>
                 <Text style={styles.unreadBadgeText}>{item.unreadCount}</Text>
@@ -283,7 +287,11 @@ export default function ChatsScreen() {
 
   return (
     <View style={styles.container}>
-      <View style={styles.header}>
+      
+      {/* Status bar ko force white karne ke liye */}
+      <StatusBar style="light" backgroundColor="#0f172a" translucent={false} />
+
+      <View style={[styles.header, { paddingTop: Math.max(insets.top, 20) + 10 }]}>
         <View>
           <Text style={styles.headerTitle}>Inbox & Rooms</Text>
           <Text style={styles.headerSub}>Long-press any room for options</Text>
@@ -310,6 +318,15 @@ export default function ChatsScreen() {
           renderItem={renderChatItem} 
           showsVerticalScrollIndicator={false} 
           contentContainerStyle={{ paddingBottom: 100, paddingTop: 10 }} 
+          refreshControl={
+            <RefreshControl
+              refreshing={refreshing}
+              onRefresh={onRefresh}
+              tintColor="#38bdf8"
+              colors={['#38bdf8']}
+              progressBackgroundColor="#1e293b"
+            />
+          }
         />
       )}
 
@@ -344,7 +361,7 @@ export default function ChatsScreen() {
         </TouchableOpacity>
       </Modal>
 
-      {/* 🌟 PREMIUM CREATE PROJECT ROOM MODAL */}
+      {/* PREMIUM CREATE PROJECT ROOM MODAL */}
       <Modal visible={isGroupModalVisible} animationType="fade" transparent={true}>
         <View style={styles.modalOverlay}>
           <View style={styles.modalContentPremium}>
@@ -394,7 +411,7 @@ export default function ChatsScreen() {
         </View>
       </Modal>
 
-      {/* 🌟 PREMIUM 1-ON-1 SEARCH MODAL */}
+      {/*  1-ON-1 SEARCH MODAL */}
       <Modal visible={isSearchVisible} animationType="fade" transparent={true}>
         <View style={styles.modalOverlay}>
           <View style={styles.modalContentPremium}>
@@ -430,13 +447,9 @@ export default function ChatsScreen() {
                       </View>
                     </TouchableOpacity>
 
-                    <TouchableOpacity 
-                      onPress={() => startChat(item._id)} 
-                      style={styles.chatIconBtn}
-                    >
+                    <TouchableOpacity onPress={() => startChat(item._id)} style={styles.chatIconBtn}>
                       <Ionicons name="chatbubble-ellipses" size={20} color="#38bdf8" />
                     </TouchableOpacity>
-
                   </View>
                 )}
               />
@@ -445,7 +458,7 @@ export default function ChatsScreen() {
         </View>
       </Modal>
 
-      {/* 🌟 GENERIC CUSTOM MINI ALERT MODAL */}
+      {/* GENERIC CUSTOM MINI ALERT MODAL */}
       <Modal visible={customAlert.visible} transparent={true} animationType="fade">
         <View style={styles.customAlertOverlay}>
           <View style={styles.customAlertBox}>
@@ -473,7 +486,16 @@ export default function ChatsScreen() {
 
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: '#020617' },
-  header: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingHorizontal: 20, paddingBottom: 20, paddingTop: 50, backgroundColor: '#0f172a', borderBottomWidth: 1, borderColor: '#1e293b' },
+  header: { 
+    flexDirection: 'row', 
+    justifyContent: 'space-between', 
+    alignItems: 'center', 
+    paddingHorizontal: 20, 
+    paddingBottom: 20, 
+    backgroundColor: '#0f172a', 
+    borderBottomWidth: 1, 
+    borderColor: '#1e293b' 
+  },
   headerTitle: { color: '#f8fafc', fontSize: 24, fontWeight: '900', letterSpacing: 0.5 },
   headerSub: { color: '#64748b', fontSize: 11, marginTop: 2 },
   addIconBtn: { backgroundColor: '#38bdf8', padding: 8, borderRadius: 12, shadowColor: '#38bdf8', shadowOffset: {width: 0, height: 4}, shadowOpacity: 0.3, shadowRadius: 6, elevation: 5 },
@@ -485,7 +507,6 @@ const styles = StyleSheet.create({
   chatName: { color: '#f8fafc', fontSize: 15, fontWeight: 'bold', letterSpacing: 0.2 },
   latestMessage: { color: '#94a3b8', fontSize: 12 },
   
-  // 👇 NAYA: Unread Badge Style
   unreadBadge: { backgroundColor: '#10b981', borderRadius: 12, paddingHorizontal: 8, paddingVertical: 4, marginLeft: 10, minWidth: 26, alignItems: 'center', justifyContent: 'center' },
   unreadBadgeText: { color: '#fff', fontSize: 11, fontWeight: 'bold' },
 

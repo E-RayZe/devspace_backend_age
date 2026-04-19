@@ -4,15 +4,44 @@
     "slug": "devspace",
     "scheme": "devspace",
     "version": "1.0.0",
-    "android": {
-      "softwareKeyboardLayoutMode": "resize",
+    "owner": "try01116",
+    "icon": "./assets/images/icon.png",
+    "splash": {
+      "image": "./assets/images/splash.png",
+      "resizeMode": "cover",
       "backgroundColor": "#020617"
+    },
+    "android": {
+      "package": "com.try01116.devspace",
+      "googleServicesFile": "./google-services.json",
+      "softwareKeyboardLayoutMode": "pan",
+      "backgroundColor": "#020617",
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/images/icon.png",
+        "backgroundColor": "#020617"
+      }
+    },
+    "androidStatusBar": {
+      "translucent": false,
+      "backgroundColor": "#020617"
+    },
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.try01116.devspace"
     },
     "extra": {
       "eas": {
         "projectId": "4b4eadfb-c496-43a1-800e-6e1cd3f3d645"
       }
     },
-    "owner": "try01116"
+    "plugins": [
+      [
+        "expo-notifications",
+        {
+          "icon": "./assets/images/icon.png",
+          "color": "#38bdf8"
+        }
+      ]
+    ]
   }
-}
+}   
